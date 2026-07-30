@@ -1,0 +1,77 @@
+const BASE_URL = ''
+
+function buildQueryString(params) {
+  const searchParams = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    // 跳过 undefined、null、空字符串
+    if (value === undefined || value === null || value === '') {
+      return
+    }
+    searchParams.append(key, value)
+  })
+  return searchParams.toString()
+}
+
+async function request(path, options = {}) {
+  const token = localStorage.getItem('token')
+  const headers = {
+    'Content-Type': 'application/json',
+    ...options.headers,
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+
+  const response = await fetch(`${BASE_URL}${path}`, {
+    ...options,
+    headers,
+  })
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({ detail: 'Request failed' }))
+    throw new Error(error.detail || 'Request failed')
+  }
+
+  return response.json()
+}
+
+export const api = {
+  // Auth
+  login: (username, password) =>
+    request('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  getMe: () => request('/api/auth/me'),
+
+  // Worklogs
+  getWorklogSummary: (params) => {
+    const query = buildQueryString(params)
+    return request(`/api/worklogs/summary?${query}`)
+  },
+
+  getWorklogDetail: (params) => {
+    const query = buildQueryString(params)
+    return request(`/api/worklogs/detail?${query}`)
+  },
+
+  // Employees
+  getEmployees: (params) => {
+    const query = buildQueryString(params)
+    return request(`/api/employees?${query}`)
+  },
+
+  // Tasks
+  getTasks: (params) => {
+    const query = buildQueryString(params)
+    return request(`/api/tasks?${query}`)
+  },
+
+  // Export
+  exportHours: (params) => {
+    const query = buildQueryString(params)
+    const token = localStorage.getItem('token')
+    window.open(`/api/export/hours?${query}&token=${token}`, '_blank')
+  },
+}
