@@ -13,6 +13,7 @@ class DataLoader:
         self._employees: Dict[str, Dict] = {}
         self._tasks: List[Dict] = []
         self._worklogs: List[Dict] = []
+        self._performance_forms: Dict[str, Dict] = {}; self._monthly_attendances: Dict[str, List[Dict]] = {}
         self._loaded = False
 
     def load_all(self):
@@ -21,6 +22,7 @@ class DataLoader:
         self._load_employees()
         self._load_tasks()
         self._load_worklogs()
+        self._load_performance_forms(); self._load_monthly_attendances()
         self._loaded = True
 
     def _load_employees(self):
@@ -52,6 +54,21 @@ class DataLoader:
     def worklogs(self) -> List[Dict]:
         self.load_all()
         return self._worklogs
+
+    def _load_performance_forms(self):
+        with open(f"{self.data_dir}/performance_review_forms.csv", encoding="utf-8-sig") as f:
+            self._performance_forms = {f"{r['user_id']}|{r['year']}|{r['quarter']}": r for r in csv.DictReader(f)}
+    def _load_monthly_attendances(self):
+        with open(f"{self.data_dir}/monthly_attendances.csv", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                self._monthly_attendances.setdefault(r["user_id"], []).append(r)
+        for v in self._monthly_attendances.values(): v.sort(key=lambda r: r["ym"])
+    @property
+    def performance_forms(self) -> Dict[str, Dict]:
+        self.load_all(); return self._performance_forms
+    @property
+    def monthly_attendances(self) -> Dict[str, List[Dict]]:
+        self.load_all(); return self._monthly_attendances
 
     def get_dept_list(self) -> List[str]:
         """获取所有部门列表"""

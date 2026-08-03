@@ -3,15 +3,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from .config import settings
 from .database import engine, Base
 from .api.auth import router as auth_router
-from .api.chat import router as chat_router
+from .api.chat import (
+    router as chat_router,
+    reset_conversation_cache,
+    get_executor_code_version,
+)
 from .api.worklogs import router as worklogs_router
 from .api.employees import router as employees_router
 from .api.tasks import router as tasks_router
 from .api.export import router as export_router
+from .api.performance import router as performance_router
 
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title=settings.app_name)
+
+
+@app.on_event("startup")
+def _on_startup_clear_stale_conversations():
+    """启动/热重载启动时清空会话缓存，避免旧版本 SafeReActExecutor 被意外复用。"""
+    reset_conversation_cache()
+
 
 # CORS配置
 app.add_middleware(
@@ -29,13 +41,22 @@ app.include_router(worklogs_router)
 app.include_router(employees_router)
 app.include_router(tasks_router)
 app.include_router(export_router)
+app.include_router(performance_router)
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "app": settings.app_name}
+    return {
+        "status": "ok",
+        "app": settings.app_name,
+        "executor_code_version": get_executor_code_version(),
+    }
 
 
 @app.get("/api/version")
 def get_version():
-    return {"version": "1.0.0", "name": settings.app_name}
+    return {
+        "version": "1.0.0",
+        "name": settings.app_name,
+        "executor_code_version": get_executor_code_version(),
+    }

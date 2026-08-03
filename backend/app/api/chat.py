@@ -3,7 +3,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 import json
 import uuid
-from typing import Dict
+import time
+from typing import Dict, Tuple, Any
 
 from ..database import get_db
 from ..dependencies import get_current_user
@@ -16,16 +17,32 @@ from ..agent.tools.query_worklogs import QueryWorklogsTool
 from ..agent.tools.query_employees import QueryEmployeesTool
 from ..agent.tools.query_tasks import QueryTasksTool
 from ..agent.tools.export_excel import ExportExcelTool
+from ..agent.tools.query_performance import QueryPerformanceTool
 from ..agent.tools.text_to_sql import TextToSQLTool
 from ..agent.react_executor import SafeReActExecutor
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
+# 每次模块（重新）加载时生成一个新的 code_version；用于 uvicorn --reload
+# 后缓存里的旧 SafeReActExecutor（基于 react_executor.py 旧版本）不会再被命中。
+_EXECUTOR_CODE_VERSION: str = f"v-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+
 # 内存中的会话存储（生产环境应使用Redis或数据库）
-# key: conversation_id, value: executor instance
-_conversations: Dict[str, SafeReActExecutor] = {}
+# key: conversation_id, value: tuple(version, executor)
+_conversations: Dict[str, Tuple[str, SafeReActExecutor]] = {}
 # 会话用户映射，用于权限校验
 _conversation_users: Dict[str, int] = {}
+
+
+def get_executor_code_version() -> str:
+    """用于健康检查/调试"""
+    return _EXECUTOR_CODE_VERSION
+
+
+def reset_conversation_cache() -> None:
+    """清空全局会话缓存（应用启动时调用，避免热重载旧代码executor被复用）"""
+    _conversations.clear()
+    _conversation_users.clear()
 
 
 def _create_executor(current_user: User) -> SafeReActExecutor:
@@ -45,6 +62,7 @@ def _create_executor(current_user: User) -> SafeReActExecutor:
     registry.register(QueryEmployeesTool(scope))
     registry.register(QueryTasksTool(scope))
     registry.register(ExportExcelTool(scope))
+    registry.register(QueryPerformanceTool(scope))
 
     # 仅管理员注册Text-to-SQL工具
     if scope.role == "admin":
@@ -56,22 +74,31 @@ def _create_executor(current_user: User) -> SafeReActExecutor:
 def _get_or_create_executor(
     current_user: User,
     conversation_id: str = None
-) -> tuple:
-    """获取或创建执行器，返回 (executor, conversation_id)"""
+) -> Tuple[SafeReActExecutor, str]:
+    """获取或创建执行器，返回 (executor, conversation_id)。
+
+    关键保障：若缓存命中时发现 version 不匹配（模块已热重载），视为旧代码 executor 失效 → 强制重建。
+    """
     if conversation_id and conversation_id in _conversations:
-        # 校验会话归属
-        if _conversation_users.get(conversation_id) == current_user.id:
-            return _conversations[conversation_id], conversation_id
+        stored_version, cached_exec = _conversations[conversation_id]
+        if (
+            stored_version == _EXECUTOR_CODE_VERSION
+            and _conversation_users.get(conversation_id) == current_user.id
+        ):
+            return cached_exec, conversation_id
+
+        # 版本不一致或权限校验失败：清理脏缓存，后续按新会话创建
+        del _conversations[conversation_id]
+        _conversation_users.pop(conversation_id, None)
 
     # 创建新会话
     new_id = conversation_id or str(uuid.uuid4())
     executor = _create_executor(current_user)
-    _conversations[new_id] = executor
+    _conversations[new_id] = (_EXECUTOR_CODE_VERSION, executor)
     _conversation_users[new_id] = current_user.id
 
     # 限制会话数量，防止内存泄漏（最多保留100个会话）
     if len(_conversations) > 100:
-        # 移除最早的会话
         oldest_key = next(iter(_conversations))
         del _conversations[oldest_key]
         del _conversation_users[oldest_key]

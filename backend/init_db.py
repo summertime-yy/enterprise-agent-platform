@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from app.database import SessionLocal, Base, engine
 from app.services.auth_service import create_user
 from app.models import User, Conversation, Message, Notification, Feedback  # noqa: F401
+from app.models.performance import PerformanceReviewForm, MonthlyAttendance  # noqa: F401
 
 
 def init_db():

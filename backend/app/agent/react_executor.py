@@ -175,6 +175,8 @@ class SafeReActExecutor:
 
     def _build_routing_hint_message(self, perf_match) -> str:
         mode = perf_match.get("mode", "none")
+        if mode not in ("force", "prompt_missing"):
+            return ""
         lines = []
         lines.append("## 路由启发式（Routine Heuristic）")
         lines.append("")
@@ -198,7 +200,7 @@ class SafeReActExecutor:
             lines.append("")
             hints = perf_match.get("hints", [])
             for h in hints:
-                lines.append(f"- {h}")
+                lines.append(f"- **{h}**")
             lines.append("")
             lines.append("追问示例格式：`2025年Q1 后端开发部 绩效考核情况`")
             lines.append("")

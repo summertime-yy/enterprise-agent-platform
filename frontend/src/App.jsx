@@ -6,6 +6,7 @@ import Chat from './pages/Chat.jsx'
 import Worklogs from './pages/Worklogs.jsx'
 import Employees from './pages/Employees.jsx'
 import Tasks from './pages/Tasks.jsx'
+import Performance from './pages/Performance.jsx'
 
 function PrivateRoute({ children }) {
   const { user, loading } = useAuth()
@@ -35,6 +36,7 @@ function App() {
         <Route path="worklogs" element={<Worklogs />} />
         <Route path="employees" element={<Employees />} />
         <Route path="tasks" element={<Tasks />} />
+        <Route path="performance" element={<Performance />} />
       </Route>
     </Routes>
   )

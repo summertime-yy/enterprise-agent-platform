@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { MessageSquare, BarChart3, Users, ListTodo, LogOut, ChevronLeft, ChevronRight, Settings } from 'lucide-react'
+import { MessageSquare, BarChart3, Users, ListTodo, LogOut, ChevronLeft, ChevronRight, TrendingUp } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 
 const menuItems = [
@@ -8,6 +8,7 @@ const menuItems = [
   { path: '/worklogs', label: '工时分析', icon: BarChart3 },
   { path: '/employees', label: '人员管理', icon: Users },
   { path: '/tasks', label: '任务看板', icon: ListTodo },
+  { path: '/performance', label: '绩效考核', icon: TrendingUp },
 ]
 
 export default function Layout() {
