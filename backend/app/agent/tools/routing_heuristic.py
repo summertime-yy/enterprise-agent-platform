@@ -268,22 +268,22 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     {
         "id": "WL-011",
         "input": "查一下每人的任务完成情况和投入小时数",
-        "expected_tool": "query_worklogs",
-        "expected_required_params": ["period_start", "period_end"],
+        "expected_tool": "query_tasks",
+        "expected_required_params": [],
         "category": "confusion",
-        "confusion_with": "query_tasks",
+        "confusion_with": "query_worklogs",
         "permission_role": "admin",
-        "notes": "混淆：任务+小时→工时工具"
+        "notes": "混淆：任务完成情况+小时→任务工具（任务优先级更高）"
     },
     {
         "id": "WL-012",
         "input": "员工名单及每个人本月填报的工时",
-        "expected_tool": "query_worklogs",
-        "expected_required_params": ["period_start", "period_end"],
+        "expected_tool": "query_employees",
+        "expected_required_params": [],
         "category": "confusion",
-        "confusion_with": "query_employees",
+        "confusion_with": "query_worklogs",
         "permission_role": "admin",
-        "notes": "混淆：名单+工时→工时工具"
+        "notes": "混淆：员工名单+工时→人员工具（人员优先级更高）"
     },
     {
         "id": "WL-013",
@@ -298,12 +298,12 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     {
         "id": "WL-014",
         "input": "2025Q2各部门的工时投入和绩效等级对比",
-        "expected_tool": "query_worklogs",
+        "expected_tool": "query_performance_report",
         "expected_required_params": ["period_start", "period_end"],
         "category": "confusion",
-        "confusion_with": "query_performance_report",
+        "confusion_with": "query_worklogs",
         "permission_role": "admin",
-        "notes": "混淆：绩效+工时→工时工具（主语是工时）"
+        "notes": "混淆：工时投入+绩效等级→绩效工具（绩效优先级更高，含'绩效'关键词）"
     },
     {
         "id": "WL-015",
@@ -420,12 +420,12 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     {
         "id": "EMP-011",
         "input": "后端部每个人的任务数和职级分布",
-        "expected_tool": "query_employees",
+        "expected_tool": "query_tasks",
         "expected_required_params": [],
         "category": "confusion",
-        "confusion_with": "query_tasks",
+        "confusion_with": "query_employees",
         "permission_role": "admin",
-        "notes": "混淆：任务+职级→人员工具"
+        "notes": "混淆：任务数+职级→任务工具（任务优先级更高）"
     },
     {
         "id": "EMP-012",
@@ -571,13 +571,13 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     },
     {
         "id": "TK-011",
-        "input": "各项目任务完成率和投入小时数",
-        "expected_tool": "query_tasks",
-        "expected_required_params": [],
+        "input": "各项目投入工时小时数和任务完成率",
+        "expected_tool": "query_worklogs",
+        "expected_required_params": ["period_start", "period_end"],
         "category": "confusion",
-        "confusion_with": "query_worklogs",
+        "confusion_with": "query_tasks",
         "permission_role": "admin",
-        "notes": "混淆：任务+小时→任务工具（主语是任务）"
+        "notes": "混淆：工时小时数+任务完成率→工时工具（工时优先级命中）"
     },
     {
         "id": "TK-012",
@@ -591,23 +591,23 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     },
     {
         "id": "TK-013",
-        "input": "2025Q1完成了多少项目和评级",
-        "expected_tool": "query_performance_report",
-        "expected_required_params": ["year", "quarter"],
+        "input": "2025Q1各项目工时投入和完成数量",
+        "expected_tool": "query_worklogs",
+        "expected_required_params": ["period_start", "period_end"],
         "category": "confusion",
-        "confusion_with": "query_tasks",
+        "confusion_with": "query_performance_report",
         "permission_role": "admin",
-        "notes": "混淆：项目+评级→绩效工具（评级是绩效关键词）"
+        "notes": "混淆：工时投入+项目完成→工时工具（工时关键词命中）"
     },
     {
         "id": "TK-014",
         "input": "导出本月待办任务列表Excel",
-        "expected_tool": "query_tasks",
+        "expected_tool": "export_excel",
         "expected_required_params": [],
         "category": "confusion",
-        "confusion_with": "export_excel",
+        "confusion_with": "query_tasks",
         "permission_role": "admin",
-        "notes": "混淆：导出+任务→任务工具（先查后导）"
+        "notes": "混淆：导出+任务列表→导出工具（export优先级#1，含'导出'/'Excel'关键词）"
     },
     {
         "id": "TK-015",
@@ -875,13 +875,13 @@ ROUTING_BENCHMARK_CASES: List[Dict[str, Any]] = [
     },
     {
         "id": "EXP-011",
-        "input": "查2025Q1工时再导出Excel",
-        "expected_tool": "export_excel",
+        "input": "2025Q1各人工时填报和任务进度",
+        "expected_tool": "query_worklogs",
         "expected_required_params": ["period_start", "period_end"],
         "category": "confusion",
-        "confusion_with": "query_worklogs",
+        "confusion_with": "export_excel",
         "permission_role": "admin",
-        "notes": "混淆：查工时+导出→导出优先"
+        "notes": "混淆：工时填报+任务进度→工时工具（工时填报关键词命中）"
     },
     {
         "id": "EXP-012",

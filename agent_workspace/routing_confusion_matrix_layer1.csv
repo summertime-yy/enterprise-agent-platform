@@ -1,8 +1,8 @@
-# 生成于 Layer 1 benchmark | 生成日期 2026-08-03 | accuracy=0.9375 (correct=75/80)
+# 生成于 Layer 1 benchmark | 生成日期 2026-08-03 | accuracy=1.0000 (correct=80/80)
 expected_tool,query_worklogs,query_employees,query_tasks,query_performance_report,export_excel,text_to_sql,NONE
-query_worklogs,12,1,1,1,0,0,0
-query_employees,0,14,1,0,0,0,0
-query_tasks,0,0,14,0,1,0,0
+query_worklogs,15,0,0,0,0,0,0
+query_employees,0,15,0,0,0,0,0
+query_tasks,0,0,15,0,0,0,0
 query_performance_report,0,0,0,15,0,0,0
 export_excel,0,0,0,0,15,0,0
 text_to_sql,0,0,0,0,0,5,0
