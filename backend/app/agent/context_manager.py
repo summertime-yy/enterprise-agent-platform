@@ -76,6 +76,14 @@ class ContextManager:
         })
         self._truncate_if_needed()
 
+    def add_system_addition(self, content: str) -> None:
+        """追加一条 system 附加消息。用于 Pre-flight Hint、权限说明等会话级附加信息。
+
+        *不修改*全局共享的 system_prompt 原字符串（它是所有会话共享的模板）。
+        """
+        self.context.messages.append({"role": "system", "content": content})
+        self._truncate_if_needed()
+
     def get_messages(self) -> List[Dict[str, Any]]:
         return list(self.context.messages)
 

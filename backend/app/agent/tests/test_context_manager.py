@@ -36,3 +36,28 @@ def test_clear_keeps_system():
     cm.clear()
     assert cm.message_count == 1
     assert cm.get_messages()[0]["role"] == "system"
+
+
+def test_add_system_addition_does_not_modify_original_system_prompt():
+    original_prompt = "你是一个助手"
+    cm = ContextManager(system_prompt=original_prompt)
+    cm.add_system_addition("Pre-flight Hint: 当前用户权限为管理员")
+    assert cm.system_prompt == original_prompt
+    msgs = cm.get_messages()
+    assert msgs[0]["role"] == "system"
+    assert msgs[0]["content"] == original_prompt
+    assert msgs[-1]["role"] == "system"
+    assert msgs[-1]["content"] == "Pre-flight Hint: 当前用户权限为管理员"
+    assert cm.message_count == 2
+
+
+def test_add_system_addition_triggers_truncate_if_needed():
+    cm = ContextManager(system_prompt="system", max_messages=4)
+    cm.add_user_message("u1")
+    cm.add_assistant_message("a1")
+    assert cm.message_count == 3
+    cm.add_system_addition("extra hint")
+    assert cm.message_count <= 4
+    assert cm.get_messages()[0]["role"] == "system"
+    assert cm.get_messages()[-1]["role"] == "system"
+    assert cm.get_messages()[-1]["content"] == "extra hint"
