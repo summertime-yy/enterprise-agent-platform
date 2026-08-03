@@ -1,12 +1,72 @@
 import json
 import asyncio
+import re
+import uuid as _uuid_mod
 from datetime import datetime, timedelta
-from typing import AsyncGenerator, Dict, Any
+from typing import AsyncGenerator, Dict, Any, Optional, Tuple
 from .llm_provider import LLMProvider
 from .tool_registry import ToolRegistry
 from .context_manager import ContextManager
 from .guardrails import InputGuard, ExecutionGuard, OutputGuard
 from ..data.permission_filter import PermissionScope
+
+uuid = _uuid_mod.uuid4
+
+
+_PERF_KEYWORDS = [
+    "绩效", "考核", "评级", "grade", "综合总分", "任务基数",
+    "强制分布", "K值", "KPI排名", "季度考核", "年度考核",
+    "绩效报表", "绩效汇总", "绩效明细", "绩效考核表",
+    "任务分", "工时分", "A档", "B档", "C档", "D档", "A档卓越", "D档需改进",
+]
+
+
+def _match_performance_query(user_input: str) -> Dict[str, Any]:
+    """高性能关键词匹配 → 优先强制 query_performance_report 工具调用。
+
+    返回: dict 字段:
+      - mode: 'force'(年+季全,直接execute) / 'prompt_missing'(有绩效关键词但缺年/季,直接输出追问) / 'none'(不匹配)
+      - params: 若 mode=force 则为参数
+      - hints: 若 mode=prompt_missing 则为缺失项列表
+    """
+    empty: Dict[str, Any] = {"mode": "none"}
+    if not user_input:
+        return empty
+    text = user_input
+    has_kw = any(k in text for k in _PERF_KEYWORDS)
+    if not has_kw:
+        return empty
+
+    y_match = re.search(r"(20[2-5]\d)\s*年?", text)
+    year = int(y_match.group(1)) if y_match else None
+    q_match = re.search(r"第?([1-4])季度|Q([1-4])", text, re.IGNORECASE)
+    quarter = None
+    if q_match:
+        qv = q_match.group(1) or q_match.group(2)
+        quarter = f"Q{qv}"
+    if year is None or quarter is None:
+        hints = []
+        if year is None:
+            hints.append("年份（2024 / 2025 / 2026）")
+        if quarter is None:
+            hints.append("季度（Q1 / Q2 / Q3 / Q4）")
+        return {"mode": "prompt_missing", "hints": hints}
+
+    dept2_match = re.search(
+        r"(后端开发部|前端开发部|算法研究部|质量保障部|系统架构部)", text
+    )
+    dept1_match = re.search(r"(研发事业群)", text)
+    params: Dict[str, Any] = {"year": year, "quarter": quarter}
+    if dept2_match:
+        params["dept_lv2"] = dept2_match.group(1)
+    elif dept1_match:
+        params["dept_lv1"] = dept1_match.group(1)
+
+    uid_match = re.search(r"EMP\d{3}", text)
+    if uid_match:
+        params["user_id"] = uid_match.group(0)
+
+    return {"mode": "force", "params": params, "year": year, "quarter": quarter}
 
 
 class SafeReActExecutor:
@@ -109,8 +169,44 @@ class SafeReActExecutor:
             "query_tasks": "任务查询",
             "export_excel": "Excel导出",
             "text_to_sql": "Text-to-SQL",
+            "query_performance_report": "绩效查询",
         }
         return name_map.get(tool_name, tool_name)
+
+    def _build_routing_hint_message(self, perf_match) -> str:
+        mode = perf_match.get("mode", "none")
+        lines = []
+        lines.append("## 路由启发式（Routine Heuristic）")
+        lines.append("")
+        lines.append(f"当前用户输入疑似**绩效考核查询**请求（mode = {mode}）。")
+        lines.append("")
+        if mode == "force":
+            lines.append("检测到完整的年+季参数，建议**优先调用 query_performance_report 工具**。")
+            lines.append("")
+            lines.append("已解析参数：")
+            year = perf_match.get("year")
+            quarter = perf_match.get("quarter")
+            params = perf_match.get("params", {})
+            lines.append(f"- year = {year}")
+            lines.append(f"- quarter = {quarter}")
+            lines.append(f"- params = {json.dumps(params, ensure_ascii=False)}")
+            lines.append("")
+            lines.append("请使用以上参数（或你自己从用户输入重新解析的等价参数）调用 query_performance_report。")
+            lines.append("如果 query_performance_report 返回错误，再考虑调用其他工具。")
+        elif mode == "prompt_missing":
+            lines.append("检测到绩效关键词，但缺少**必填参数**，建议先向用户追问以下缺失项：")
+            lines.append("")
+            hints = perf_match.get("hints", [])
+            for h in hints:
+                lines.append(f"- {h}")
+            lines.append("")
+            lines.append("追问示例格式：`2025年Q1 后端开发部 绩效考核情况`")
+            lines.append("")
+            lines.append("**注意**：这只是路由启发式，并非强制指令。")
+            lines.append("如果你从上下文中推断出缺失参数，也可以直接补全并调用工具。")
+        lines.append("")
+        lines.append("—— Pre-flight Hint（系统注入，不影响你按实际情况自由选择工具）")
+        return "\n".join(lines)
 
     async def run(self, user_input: str) -> AsyncGenerator[Dict[str, Any], None]:
         # 输入侧护栏检查
@@ -125,6 +221,14 @@ class SafeReActExecutor:
         self.context.add_user_message(user_input)
 
         iteration = 0
+
+        perf_match = _match_performance_query(user_input)
+        if perf_match["mode"] != "none":
+            hint_text = self._build_routing_hint_message(perf_match)
+            self.context.add_system_addition(hint_text)
+            truncated = hint_text if len(hint_text) <= 180 else hint_text[:180] + "..."
+            yield {"type": "thought", "content": f"[Pre-flight Hint] 路由启发式已注入 context: {truncated}"}
+
         while iteration < self.max_iterations:
             iteration += 1
 
@@ -264,6 +368,15 @@ class SafeReActExecutor:
         elif tool_name == "query_tasks":
             total = data.get("total", 0)
             return f"查询到 {total} 条任务记录"
+
+        elif tool_name == "query_performance_report":
+            n = data.get("row_count") if isinstance(data, dict) else None
+            if n is None and isinstance(data, dict):
+                md = data.get("markdown", "") or data.get("text", "")
+                lines = [ln for ln in md.splitlines() if ln.strip().startswith("|") and "---" not in ln]
+                non_hdr = [ln for ln in lines if "员工号" not in ln and "KPI" not in ln and "总人数" not in ln and "综合总分K平均分" not in ln and "A档卓越率" not in ln and "D档需改进率" not in ln]
+                n = len(non_hdr)
+            return f"查询到 {n if n is not None else '若干'} 条绩效考核记录"
 
         elif tool_name == "export_excel":
             return "Excel文件生成成功"
