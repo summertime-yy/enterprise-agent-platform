@@ -9,6 +9,11 @@ dry-run: 不调 LLM，用 RoutingHeuristicClassifier 代替 actual_tool，验证
      python backend/scripts/evaluate_routing_with_llm.py --only-ids PERF-CONF-001,PERF-CONF-002
   3) 真实 LLM 全量：
      python backend/scripts/evaluate_routing_with_llm.py --sample 80 --user admin
+
+反模式记录（Gate Fix #1）：
+  - Step 1 空脚本：只解析参数 print EMPTY-SCRIPT + sys.exit(0)，不产生 3 产物（RED 证明用）。
+  - Step 2 跑 --dry-run sample=2 无 3 产物：空脚本阶段 summary txt / confusion csv / failed csv 三个文件均缺失，
+    用来验证"若不实现 Step3 则流水线验收失败"；真实实现后不应再出现此现象。
 """
 from __future__ import annotations
 import argparse
@@ -49,6 +54,7 @@ ALLOWED_TOOLS = [
 
 
 def _parse_args() -> argparse.Namespace:
+    """解析 CLI 参数（sample/only-ids/output-dir/user/dry-run）。"""
     p = argparse.ArgumentParser(description="Layer2 LLM 路由评测")
     p.add_argument("--sample", type=int, default=20)
     p.add_argument("--only-ids", type=str, default="", help="逗号分隔")
@@ -59,6 +65,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _select_cases(args) -> List[Dict[str, Any]]:
+    """按 only-ids 或 sample 选 CASES 子集，覆写 permission_role，返回副本不污染全局。"""
     if args.only_ids:
         ids = {s.strip() for s in args.only_ids.split(",") if s.strip()}
         sub = [c for c in CASES if c["id"] in ids]
@@ -68,6 +75,7 @@ def _select_cases(args) -> List[Dict[str, Any]]:
 
 
 def _build_executor(role: str, *, dry_run: bool):
+    """构建 PermissionScope + ToolRegistry + SafeReActExecutor；dry_run 用 _DryRunLLM 不调 LLM。"""
     scope = PermissionScope(
         user_id="EMP000",
         role=role,
@@ -99,6 +107,7 @@ def _build_executor(role: str, *, dry_run: bool):
 
 
 async def _run_one_case(case: Dict[str, Any], *, dry_run: bool, global_role: str) -> Dict[str, Any]:
+    """跑单条 case：dry_run 用 RHC 伪路由；真调消费 events 取首条 tool_call；立即中止；返回打分 dict。"""
     if dry_run:
         actual_tool = RHC.classify(case["input"], case.get("permission_role", "admin"))
         actual_params: Dict[str, Any] = {}
@@ -181,26 +190,8 @@ def _calc_per_tool_metrics(results: List[Dict[str, Any]]) -> Dict[str, Dict[str,
     return out
 
 
-def main() -> int:
-    args = _parse_args()
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cases = _select_cases(args)
-    print(f"[Layer2] 评测 case 数: {len(cases)}  dry_run={args.dry_run}  user={args.user}")
-
-    results: List[Dict[str, Any]] = []
-    for i, c in enumerate(cases, 1):
-        print(f"  [{i}/{len(cases)}] id={c['id']} ... ", end="", flush=True)
-        t0 = time.time()
-        r = asyncio.run(_run_one_case(c, dry_run=args.dry_run, global_role=args.user))
-        dt = time.time() - t0
-        mt, mp = _score(r)
-        r["match_tool"] = mt
-        r["match_required_params"] = mp
-        results.append(r)
-        mark = "OK" if mt else "FAIL-tool"
-        print(f"{mark} exp={r['expected_tool']} act={r['actual_tool']} dt={dt:.3f}s")
-
+def _compute_metrics(results: List[Dict[str, Any]], cases: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """算 per-tool P/R/F1 + overall accuracy + PERF-CONF fail 计数。"""
     total = len(results)
     correct_tool = sum(1 for r in results if r["match_tool"])
     correct_params = sum(1 for r in results if r["match_required_params"])
@@ -211,25 +202,41 @@ def main() -> int:
     )
     correct_tool_rate = (correct_tool / total) if total else 0.0
     correct_params_rate = (correct_params / total) if total else 0.0
-
     per_tool = _calc_per_tool_metrics(results)
-
     matrix: Dict[str, Counter] = defaultdict(Counter)
     for r in results:
         act = r["actual_tool"] if r["actual_tool"] in ALLOWED_TOOLS else "NONE"
         matrix[r["expected_tool"]][act] += 1
+    return {
+        "total": total,
+        "correct_tool": correct_tool,
+        "correct_params": correct_params,
+        "tool_fail_count": tool_fail_count,
+        "perf_conf_fail_count": perf_conf_fail_count,
+        "correct_tool_rate": correct_tool_rate,
+        "correct_params_rate": correct_params_rate,
+        "per_tool": per_tool,
+        "matrix": matrix,
+    }
 
-    ts = time.strftime("%Y%m%d_%H%M%S")
+
+def _write_outputs(args, ts: str, results: List[Dict[str, Any]], metrics: Dict[str, Any]) -> Tuple[Path, Path, Path]:
+    """写 summary txt / confusion csv / failed csv 三个产物到 args.output_dir。"""
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     summary_path = out_dir / f"routing_summary_layer2_{ts}.txt"
     matrix_path = out_dir / f"routing_confusion_matrix_layer2_{ts}.csv"
     failed_path = out_dir / f"routing_failed_cases_layer2_{ts}.csv"
 
     only_ids_str = args.only_ids if args.only_ids else "(all-sampled)"
+    per_tool = metrics["per_tool"]
+    perf_conf_fail_count = metrics["perf_conf_fail_count"]
+    tool_fail_count = metrics["tool_fail_count"]
     lines = [
         f"sample={args.sample}  only_ids={only_ids_str}  user={args.user}  dry_run={args.dry_run}",
-        f"total={total}",
-        f"correct_tool_rate={correct_tool}/{total} = {correct_tool_rate:.4f}",
-        f"correct_params_rate={correct_params}/{total} = {correct_params_rate:.4f}",
+        f"total={metrics['total']}",
+        f"correct_tool_rate={metrics['correct_tool']}/{metrics['total']} = {metrics['correct_tool_rate']:.4f}",
+        f"correct_params_rate={metrics['correct_params']}/{metrics['total']} = {metrics['correct_params_rate']:.4f}",
         "",
         "Per-tool metrics:",
     ]
@@ -254,6 +261,7 @@ def main() -> int:
     summary_path.write_text("\n".join(lines), encoding="utf-8")
 
     cols = ["expected_tool"] + ALLOWED_TOOLS + ["NONE"]
+    matrix = metrics["matrix"]
     with matrix_path.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -282,6 +290,44 @@ def main() -> int:
                 r["role"],
                 r["thought_snippet"],
             ])
+    return summary_path, matrix_path, failed_path
+
+
+async def _run_all_cases(cases: List[Dict[str, Any]], *, dry_run: bool, global_role: str) -> List[Dict[str, Any]]:
+    tasks = [_run_one_case(c, dry_run=dry_run, global_role=global_role) for c in cases]
+    return await asyncio.gather(*tasks)
+
+
+def main() -> int:
+    """主流程：parse → _select_cases → 并发 asyncio gather 跑 case → metrics → write → sys.exit。"""
+    args = _parse_args()
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cases = _select_cases(args)
+    print(f"[Layer2] 评测 case 数: {len(cases)}  dry_run={args.dry_run}  user={args.user}")
+
+    raw_results = asyncio.run(_run_all_cases(cases, dry_run=args.dry_run, global_role=args.user))
+    results: List[Dict[str, Any]] = []
+    for i, (c, r) in enumerate(zip(cases, raw_results), 1):
+        mt, mp = _score(r)
+        r["match_tool"] = mt
+        r["match_required_params"] = mp
+        results.append(r)
+        mark = "OK" if mt else "FAIL-tool"
+        print(f"  [{i}/{len(cases)}] id={c['id']} {mark} exp={r['expected_tool']} act={r['actual_tool']}")
+
+    metrics = _compute_metrics(results, cases)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    summary_path, matrix_path, failed_path = _write_outputs(args, ts, results, metrics)
+
+    perf_conf_fail_count = metrics["perf_conf_fail_count"]
+    tool_fail_count = metrics["tool_fail_count"]
+    if perf_conf_fail_count > 0:
+        exit_code = 2
+    elif tool_fail_count > 0:
+        exit_code = 1
+    else:
+        exit_code = 0
 
     print("\n==== Layer2 Summary ====")
     print(summary_path.read_text(encoding="utf-8"))
