@@ -85,15 +85,15 @@ def test_benchmark_confusion_matrix_and_accuracy():
         else:
             top_errors.append((c["id"], c["input"], expected, actual))
 
-    # 写 CSV：先 header，后注释（带日期）
+    # 写 CSV：注释首行=header说明，header列名在第二行
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(CSV_COLS)
         today = time.strftime("%Y-%m-%d")
         writer.writerow([
             f"# 生成于 Layer 1 benchmark | 生成日期 {today} | accuracy={correct/total:.4f} (correct={correct}/{total})",
         ])
+        writer.writerow(CSV_COLS)
         for tool in ALLOWED_TOOLS:
             row = [tool]
             for col in CSV_COLS[1:]:

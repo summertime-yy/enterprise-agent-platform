@@ -17,10 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 KEYWORD_SETS: Dict[str, List[str]] = {
     "export_excel": [
-        "xlsx","Excel","报表附件","导表","导出来","发我文件","存为Excel","保存附件","下载下来","下载",
+        "导出","xlsx","Excel","报表附件","导表","导出来","发我文件","存为Excel","保存附件","下载下来","下载",
     ],
     "query_performance_report": [
-        "考核","评级","综合总分","任务基数","强制分布","K值","KPI排名",
+        "绩效","考核","评级","综合总分","任务基数","强制分布","K值","KPI排名",
         "季度考核","年度考核","绩效报表","绩效汇总","绩效明细","绩效考核表",
         "任务分","工时分","A档","B档","C档","D档",
         "A档卓越","D档需改进","基础任务F","总分K","H列","J列","F列","K列",
@@ -52,11 +52,11 @@ DOMAIN_TOOLS = {"query_worklogs","query_employees","query_tasks","query_performa
 
 PRIORITY_ORDER: List[str] = [
     "export_excel",
-    "text_to_sql",
     "query_performance_report",
-    "query_worklogs",
-    "query_employees",
     "query_tasks",
+    "query_employees",
+    "query_worklogs",
+    "text_to_sql",
 ]
 
 

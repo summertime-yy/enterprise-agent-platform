@@ -3,8 +3,8 @@ import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCi
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-// 开发环境走 Vite 代理（/api → 8090），避免硬编码 8080/8090 端口错误
-const API_BASE = ''
+// 开发环境直接连后端，避免Vite代理SSE问题
+const API_BASE = import.meta.env.DEV ? 'http://localhost:8080' : ''
 
 export default function Chat() {
   const [messages, setMessages] = useState([])

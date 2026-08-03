@@ -5,4 +5,3 @@ tool_registry = ToolRegistry()
 if not hasattr(tool_registry, "tools"):
     tool_registry.tools = tool_registry._tools
 
-from . import performance_report

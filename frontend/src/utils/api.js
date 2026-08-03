@@ -68,14 +68,10 @@ export const api = {
     return request(`/api/tasks?${query}`)
   },
 
-  getPerformanceReport: (p) => request(`/api/performance/report?${buildQueryString(p)}`),
-
   // Export
   exportHours: (params) => {
     const query = buildQueryString(params)
     const token = localStorage.getItem('token')
     window.open(`/api/export/hours?${query}&token=${token}`, '_blank')
   },
-
-  exportPerformance: (p) => { const q=buildQueryString(p),t=localStorage.getItem('token'); window.open(`/api/performance/export?${q}&token=${t}`, '_blank') },
 }

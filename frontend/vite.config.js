@@ -7,7 +7,7 @@ export default defineConfig({
     port: 3000,
     proxy: {
       '/api': {
-        target: process.env.VITE_API_BASE_URL || 'http://127.0.0.1:8090',
+        target: 'http://localhost:8080',
         changeOrigin: true,
         // SSE需要这些配置
         ws: false,
