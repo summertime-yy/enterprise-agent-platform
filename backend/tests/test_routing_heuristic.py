@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import get_type_hints
-from backend.app.agent.tools.routing_heuristic import (
+from app.agent.tools.routing_heuristic import (
     RoutingHeuristicClassifier as RHC,
     ROUTING_BENCHMARK_CASES as CASES,
 )

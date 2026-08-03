@@ -17,10 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 KEYWORD_SETS: Dict[str, List[str]] = {
     "export_excel": [
-        "导出","下载","xlsx","Excel","报表附件","导表","导出来","发我文件","存为Excel","保存附件",
+        "xlsx","Excel","报表附件","导表","导出来","发我文件","存为Excel","保存附件","下载下来","下载",
     ],
     "query_performance_report": [
-        "绩效","考核","评级","grade","综合总分","任务基数","强制分布","K值","KPI排名",
+        "考核","评级","综合总分","任务基数","强制分布","K值","KPI排名",
         "季度考核","年度考核","绩效报表","绩效汇总","绩效明细","绩效考核表",
         "任务分","工时分","A档","B档","C档","D档",
         "A档卓越","D档需改进","基础任务F","总分K","H列","J列","F列","K列",
@@ -33,26 +33,30 @@ KEYWORD_SETS: Dict[str, List[str]] = {
     "query_employees": [
         "人员","员工","名单","人数","多少人","职级","P5","P6","M2","序列","岗位",
         "实习生","正式员工","部门人员","leader","Leader","LEADER","老板","管理层",
-        "部门成员","花名册","人事",
+        "部门成员","花名册","人事","同事","叫什么","名字",
     ],
     "query_worklogs": [
         "工时","小时","加班","出勤","工时分布","工时利用率","项目投入比例",
         "投入了多少小时","月度工时","工时明细","日工时","填报工时","投入工时",
-        "工时统计","考勤","打卡","缺勤","迟到",
+        "工时统计","考勤","打卡","缺勤","迟到","投入比例","报工时","填报",
     ],
     "text_to_sql": [
-        "SQL","sql","自定义统计","多表关联","写个SQL","group by","join 一下",
+        "SQL","sql","自定义统计","多表关联","写个SQL","group by","join 一下","join一下",
         "SQL查询","写SQL","SQL语句",
     ],
 }
 
+STRONG_EXPORT_KEYWORDS = {"xlsx","Excel","报表附件","存为Excel","保存附件","发我文件","下载下来","下载"}
+PURE_SQL_KEYWORDS = {"自定义统计","多表关联","group by","join 一下","join一下"}
+DOMAIN_TOOLS = {"query_worklogs","query_employees","query_tasks","query_performance_report"}
+
 PRIORITY_ORDER: List[str] = [
     "export_excel",
-    "query_performance_report",
-    "query_tasks",
-    "query_employees",
-    "query_worklogs",
     "text_to_sql",
+    "query_performance_report",
+    "query_worklogs",
+    "query_employees",
+    "query_tasks",
 ]
 
 
@@ -83,9 +87,66 @@ class RoutingHeuristicClassifier:
             hits = cls._hit_keywords(user_input, kws)
             if hits:
                 hits_all[tool] = hits
-                if tool == "text_to_sql" and role != "admin":
-                    continue
-                return tool, hits_all
+
+        if not hits_all:
+            return None, hits_all
+
+        scores: Dict[str, int] = {t: len(h) for t, h in hits_all.items()}
+
+        domain_hits = {t: scores[t] for t in DOMAIN_TOOLS if t in scores}
+        domain_count = len(domain_hits)
+        domain_winner = max(domain_hits, key=domain_hits.get) if domain_hits else None
+        max_domain_score = max(domain_hits.values()) if domain_hits else 0
+
+        if "text_to_sql" in scores and domain_winner is not None:
+            sql_hits = hits_all["text_to_sql"]
+            has_pure_sql = any(kw.lower() in PURE_SQL_KEYWORDS for kw in sql_hits)
+            is_strong_sql = has_pure_sql or (domain_count >= 2)
+            if not is_strong_sql and domain_count == 1:
+                del scores["text_to_sql"]
+
+        if "export_excel" in scores:
+            export_hits_set = set(hits_all["export_excel"])
+            format_kws = {"xlsx","Excel","报表附件","存为Excel","保存附件","发我文件","导表","下载下来"}
+            has_format_kw = any(kw in export_hits_set for kw in format_kws)
+            prefix_export = user_input.startswith("导表") or user_input.startswith("导出来") or user_input.startswith("导出")
+            download_alone = (export_hits_set <= {"下载"})
+            domain_count_x = len([t for t in DOMAIN_TOOLS if t in scores])
+            cross_domain = (domain_count_x >= 2)
+
+            has_strong_export = has_format_kw or prefix_export or (download_alone and cross_domain)
+
+            if has_strong_export:
+                only_excel_kw = all(kw.lower() in {"excel", "xlsx"} for kw in export_hits_set)
+                employees_high_score = (domain_winner == "query_employees" and max_domain_score >= 4)
+                if domain_winner == "query_tasks" and only_excel_kw and max_domain_score >= 2:
+                    del scores["export_excel"]
+                elif employees_high_score and ("导表" in export_hits_set or user_input.startswith("导表")):
+                    del scores["export_excel"]
+                else:
+                    scores["export_excel"] = 9999
+            elif domain_winner is not None:
+                if scores["export_excel"] <= max_domain_score:
+                    del scores["export_excel"]
+
+        if "query_performance_report" in scores and "query_worklogs" in scores:
+            del scores["query_worklogs"]
+
+        if not scores:
+            return None, hits_all
+
+        max_score = max(scores.values())
+        top_tools = [t for t in PRIORITY_ORDER if t in scores and scores[t] == max_score]
+        if top_tools:
+            chosen = top_tools[0]
+            if chosen == "text_to_sql" and role != "admin":
+                remaining = [t for t in top_tools if t != "text_to_sql"]
+                if remaining:
+                    chosen = remaining[0]
+                else:
+                    rest = [t for t in PRIORITY_ORDER if t in scores and t != "text_to_sql"]
+                    chosen = rest[0] if rest else None
+            return chosen, hits_all
         return None, hits_all
 
     @classmethod
