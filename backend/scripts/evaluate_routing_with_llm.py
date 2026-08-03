@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -293,9 +294,9 @@ def _write_outputs(args, ts: str, results: List[Dict[str, Any]], metrics: Dict[s
     return summary_path, matrix_path, failed_path
 
 
-async def _run_all_cases(cases: List[Dict[str, Any]], *, dry_run: bool, global_role: str) -> List[Dict[str, Any]]:
+async def _run_all_cases(cases: List[Dict[str, Any]], *, dry_run: bool, global_role: str) -> List[Any]:
     tasks = [_run_one_case(c, dry_run=dry_run, global_role=global_role) for c in cases]
-    return await asyncio.gather(*tasks)
+    return await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def main() -> int:
@@ -309,11 +310,26 @@ def main() -> int:
     raw_results = asyncio.run(_run_all_cases(cases, dry_run=args.dry_run, global_role=args.user))
     results: List[Dict[str, Any]] = []
     for i, (c, r) in enumerate(zip(cases, raw_results), 1):
+        if isinstance(r, BaseException):
+            exc_tb = traceback.format_exception_only(type(r), r)
+            thought_snippet = "".join(exc_tb).replace("\n", " ")[:200]
+            case_id = c.get("id", "EXCEPTION") if c is not None else "EXCEPTION"
+            r = {
+                "id": case_id,
+                "input": c.get("input", "") if c is not None else "",
+                "expected_tool": c.get("expected_tool") if c is not None else "",
+                "actual_tool": "EXCEPTION",
+                "expected_required_params": c.get("expected_required_params", []) if c is not None else [],
+                "actual_params": {},
+                "role": c.get("permission_role", "admin") if c is not None else "admin",
+                "dry_run_flag": args.dry_run,
+                "thought_snippet": thought_snippet,
+            }
         mt, mp = _score(r)
         r["match_tool"] = mt
         r["match_required_params"] = mp
         results.append(r)
-        mark = "OK" if mt else "FAIL-tool"
+        mark = "OK" if mt else ("EXCEPTION" if r["actual_tool"] == "EXCEPTION" else "FAIL-tool")
         print(f"  [{i}/{len(cases)}] id={c['id']} {mark} exp={r['expected_tool']} act={r['actual_tool']}")
 
     metrics = _compute_metrics(results, cases)
