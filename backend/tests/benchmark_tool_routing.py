@@ -3,7 +3,7 @@
 """
 from __future__ import annotations
 import csv
-import os
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -24,12 +24,13 @@ OUTPUT_CSV = Path(__file__).resolve().parents[2] / "agent_workspace" / "routing_
 
 
 def test_benchmark_positive_cases():
+    """Positive 意图分类 accuracy=1.0 断言（共 ~50 条）。"""
     pos_cases = [c for c in CASES if c["category"] == "positive"]
     failed = []
     for c in pos_cases:
         actual = RHC.classify(c["input"], c.get("permission_role", "admin"))
         if actual != c["expected_tool"]:
-            _, hits = RHC.classify_detail(c["input"], c.get("permission_role","admin"))
+            _, hits = RHC.classify_detail(c["input"], c.get("permission_role", "admin"))
             failed.append((c["id"], c["input"], c["expected_tool"], actual, hits))
     assert not failed, (
         f"positive 失败 {len(failed)} 条（共{len(pos_cases)}）:\n"
@@ -38,10 +39,11 @@ def test_benchmark_positive_cases():
 
 
 def test_benchmark_confusion_pairs():
+    """易混淆 intent 对 accuracy=1.0 断言 + PERF-CONF 0容忍。"""
     conf_cases = [c for c in CASES if c["category"] == "confusion"]
     failed = []
     for c in conf_cases:
-        actual = RHC.classify(c["input"], c.get("permission_role","admin"))
+        actual = RHC.classify(c["input"], c.get("permission_role", "admin"))
         perf_conf = c["id"].startswith("PERF-CONF-") or (
             c["expected_tool"] == "query_performance_report"
             and c.get("confusion_with") == "query_worklogs"
@@ -54,7 +56,7 @@ def test_benchmark_confusion_pairs():
                 f"case id={c['id']} input={c['input']!r}"
             )
         if actual != c["expected_tool"]:
-            _, hits = RHC.classify_detail(c["input"], c.get("permission_role","admin"))
+            _, hits = RHC.classify_detail(c["input"], c.get("permission_role", "admin"))
             failed.append((c["id"], c["input"], c["expected_tool"], c.get("confusion_with"), actual, hits))
     assert not failed, (
         f"confusion 失败 {len(failed)} 条（共{len(conf_cases)}）:\n"
@@ -66,6 +68,7 @@ def test_benchmark_confusion_pairs():
 
 
 def test_benchmark_confusion_matrix_and_accuracy():
+    """全局 confusion matrix CSV 导出 + accuracy >= 0.95 断言。"""
     # 混淆矩阵：rows=expected, cols=actual (+NONE)
     matrix: "dict[str, Counter[str]]" = defaultdict(Counter)
     total = 0
@@ -74,7 +77,7 @@ def test_benchmark_confusion_matrix_and_accuracy():
     for c in CASES:
         total += 1
         expected = c["expected_tool"]
-        actual = RHC.classify(c["input"], c.get("permission_role","admin"))
+        actual = RHC.classify(c["input"], c.get("permission_role", "admin"))
         actual_key = actual if actual is not None else "NONE"
         matrix[expected][actual_key] += 1
         if expected == actual:
@@ -82,15 +85,15 @@ def test_benchmark_confusion_matrix_and_accuracy():
         else:
             top_errors.append((c["id"], c["input"], expected, actual))
 
-    # 写 CSV
+    # 写 CSV：先 header，后注释（带日期）
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow([
-            "# 生成于 Layer 1 benchmark",
-            f"accuracy={correct/total:.4f} (correct={correct}/{total})",
-        ])
         writer.writerow(CSV_COLS)
+        today = time.strftime("%Y-%m-%d")
+        writer.writerow([
+            f"# 生成于 Layer 1 benchmark | 生成日期 {today} | accuracy={correct/total:.4f} (correct={correct}/{total})",
+        ])
         for tool in ALLOWED_TOOLS:
             row = [tool]
             for col in CSV_COLS[1:]:
