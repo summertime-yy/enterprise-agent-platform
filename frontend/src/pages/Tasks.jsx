@@ -8,9 +8,25 @@ export default function Tasks() {
   const [status, setStatus] = useState('')
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [allProjects, setAllProjects] = useState([])
 
   const fetchData = async () => {
     setLoading(true)
+    try {
+      const fetchParams = {
+        view_type: 'count',
+        project_name: undefined,
+        status: status || undefined,
+      }
+      const allProjectsResult = await api.getTasks(fetchParams)
+      const rawProjects = Object.keys(allProjectsResult?.by_project || {})
+      const finalProjects = [...new Set([...rawProjects.filter(Boolean)])]
+      setAllProjects(finalProjects)
+    } catch (err) {
+      console.error('Failed to fetch projects list:', err)
+    } finally {
+      // no-op, fall through to actual query
+    }
     try {
       const result = await api.getTasks({
         view_type: viewType,
@@ -34,20 +50,25 @@ export default function Tasks() {
   const byProject = data?.by_project || {}
   const tasks = data?.tasks || []
 
-  // 项目列表
-  const projectList = Object.keys(byProject).slice(0, 15)
+  const projectList = (allProjects.length ? allProjects : Object.keys(byProject)).slice(0, 15)
 
   const statusConfig = {
     'Done': { icon: CheckCircle, color: 'green', label: '已完成' },
+    '已完成': { icon: CheckCircle, color: 'green', label: '已完成' },
     'In Progress': { icon: Clock, color: 'blue', label: '进行中' },
+    '进行中': { icon: Clock, color: 'blue', label: '进行中' },
     'To Do': { icon: AlertCircle, color: 'yellow', label: '待处理' },
+    '待开始': { icon: AlertCircle, color: 'yellow', label: '待开始' },
+    '已取消': { icon: AlertCircle, color: 'gray', label: '已取消' },
+    'Cancelled': { icon: AlertCircle, color: 'gray', label: '已取消' },
     '未知': { icon: ListTodo, color: 'gray', label: '未知' },
   }
 
-  // 获取状态列表
+  const statusLabelList = ['已完成', '进行中', '待开始', '已取消']
+
   const statusList = Object.keys(byStatus).length > 0
     ? Object.keys(byStatus)
-    : ['Done', 'In Progress', 'To Do']
+    : statusLabelList
 
   return (
     <div className="flex flex-col h-full">
@@ -202,9 +223,10 @@ export default function Tasks() {
                       <td className="px-5 py-3 text-sm text-gray-600">{task.project_name}</td>
                       <td className="px-5 py-3">
                         <span className={`inline-flex px-2 py-0.5 text-xs rounded-full ${
-                          task.status === 'Done' ? 'bg-green-100 text-green-700' :
-                          task.status === 'In Progress' ? 'bg-blue-100 text-blue-700' :
-                          task.status === 'To Do' ? 'bg-yellow-100 text-yellow-700' :
+                          task.status === 'Done' || task.status === '已完成' ? 'bg-green-100 text-green-700' :
+                          task.status === 'In Progress' || task.status === '进行中' ? 'bg-blue-100 text-blue-700' :
+                          task.status === 'To Do' || task.status === '待开始' ? 'bg-yellow-100 text-yellow-700' :
+                          task.status === 'Cancelled' || task.status === '已取消' ? 'bg-gray-100 text-gray-600' :
                           'bg-gray-100 text-gray-600'
                         }`}>
                           {task.status}

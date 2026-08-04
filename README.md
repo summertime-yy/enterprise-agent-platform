@@ -50,9 +50,11 @@ enterprise-agent-platform/
 ## 核心功能
 
 ### 1. Agent智能对话
-- ReAct 循环推理架构
-- 5个内置工具（工时查询、人员查询、任务查询、Excel导出、Text-to-SQL）
-- SSE流式响应
+- ReAct 循环推理架构（已去除硬编码强制路径，LLM 自主决策工具选择）
+- 6个内置工具：query_worklogs / query_employees / query_tasks / query_performance_report / export_excel / text_to_sql
+- Pre-flight Hint：启发式规则结果作为会话级 system 消息注入，不跳过 ReAct 循环
+- 工具路由两层评测体系：Layer 1 规则分类器 80 条基准 → 100%；Layer 2 LLM 离线评测脚本（dry-run 100%，真实 LLM 可配 --sample 控制烧 token）
+- SSE流式响应（9 种事件：conversation_id / thinking / thought / tool_call / tool_result / thought_final / content / done / error）
 - 三层安全护栏（输入/执行/输出）
 - 上下文滑动窗口管理
 
@@ -85,10 +87,11 @@ enterprise-agent-platform/
 cd backend
 python3 -m pip install -r requirements.txt
 python3 init_db.py          # 初始化数据库和默认用户
-uvicorn app.main:app --reload
+# LLM 配置：编辑 backend/.env，默认已配置 DeepSeek（详见"LLM API 配置"）
+uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-后端运行在 http://localhost:8000
+后端运行在 http://localhost:8080
 
 ### 启动前端
 
@@ -104,15 +107,55 @@ npm run dev
 
 | 用户名 | 密码 | 角色 | 说明 |
 |--------|------|------|------|
-| admin | admin123 | 管理员 | 可查看所有数据，可使用Text-to-SQL |
-| leader1 | leader123 | 部门负责人 | 只能查看本部门（后端开发部）数据 |
-| employee1 | employee123 | 普通员工 | 只能查看自己的数据 |
+| admin | admin123 | 管理员 | 可查看所有数据，可使用 Text-to-SQL / query_performance_report |
+| zhangsan | zs123456 | 部门负责人 | 只能查看本部门（后端开发部）数据 |
+| lisi | ls123456 | 普通员工 | 只能查看自己的数据，query_performance_report 仅返回本人 1 行 |
+
+### LLM API 配置（backend/.env）
+
+```dotenv
+# （1）DeepSeek（默认已配，含已填 API Key）
+LLM_PROVIDER=deepseek
+LLM_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx        # 填你的 DeepSeek key
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_MODEL=deepseek-chat
+
+# （2）通义千问（Qwen）
+# LLM_PROVIDER=qwen
+# LLM_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxx      # dashscope key
+# LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+# LLM_MODEL=qwen-max
+
+# （3）Mock（完全离线，不调真实 API，适合跑路由单测 + 前端联调 CoT）
+# LLM_PROVIDER=mock
+# LLM_MODEL=mock
+```
+
+切换步骤：
+1. 修改 `backend/.env`
+2. 重启后端（uvicorn --reload 会自动生效）
+3. 可选：跑 Layer 2 评测验证新模型路由能力
+   ```bash
+   cd backend
+   # dry-run（零成本验证流水线，伪LLM）
+   python scripts/evaluate_routing_with_llm.py --dry-run --sample 80
+   # 真实LLM评测（先 --sample 20 防烧 token）
+   python scripts/evaluate_routing_with_llm.py --sample 20
+   ```
 
 ## 运行测试
 
 ```bash
 cd backend
-pytest tests/ app/data/tests/ app/core/tests/ app/agent/tests/ -v
+pytest tests/ app/data/tests/ app/core/tests/ app/agent/tests/ tests/benchmark_tool_routing.py -v
+```
+
+工具路由评测（Layer 1，零 token 成本）：
+```bash
+cd backend
+pytest tests/benchmark_tool_routing.py -v
+# 产物：backend/tests/outputs/tool_routing_confusion_matrix_{date}.csv
+# 标准：accuracy ≥ 0.95（80/80），PERF-CONF-001/002 两条 0 容忍
 ```
 
 ## Agent工程能力
@@ -136,24 +179,30 @@ pytest tests/ app/data/tests/ app/core/tests/ app/agent/tests/ -v
 
 ## 测试覆盖
 
-共 50 个单元测试，覆盖：
+共 50+23=73 个单元测试，覆盖：
 - 数据加载与权限过滤 (6)
 - 分析引擎核心 (8)
 - Excel导出 (2)
 - LLM Provider (3)
 - 工具注册与执行 (4)
-- 核心工具 (12)
+- 核心工具 (12，含 query_performance_report)
 - 三层护栏 (6)
-- 上下文管理 (4)
+- 上下文管理 (4，含 add_system_addition + truncate 场景)
 - ReAct执行器 (3)
+- **工具路由基准测试 (23)**：Layer 1 规则分类器 × 80条评测集 + 混淆矩阵 CSV + 0容忍断言
 
 ## 后续规划
 
-- [ ] 对话历史持久化
-- [ ] 反馈系统（点赞/点踩）
-- [ ] Agent评估体系
-- [ ] 更多工具接入
+- [ ] **真实 LLM Layer 2 评测跑通**：`evaluate_routing_with_llm.py --sample 80` 全量，拿到准确率 + 失败案例分析报告
+- [ ] **前端端到端路由验证**：对话页验证工具名、参数、调用顺序是否符合预期（截图对比 GS-11/12/13）
+- [x] 对话历史持久化
+- [x] 反馈系统（点赞/点踩）
+- [x] Agent评估体系（两层评测框架已落地）
+- [ ] 更多工具接入（飞书日程/审批/邮件）
 - [ ] 工作流编排
 - [ ] 知识库检索增强 (RAG)
 - [ ] 多轮对话优化
 - [ ] 生产环境部署配置
+- [ ] **工具路由混淆 case 扩充**：从 80→150 条，补充跨工具边界 query（如 "把任务分低于60的人导出"）
+- [ ] **前端工具结果体感增强**：表格 → 柱/饼图、导出按钮、复制 Markdown、重新生成
+- [ ] **可观测性**：每次 tool_call 记审计表，对话级 token 成本，路由准确率看板

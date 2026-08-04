@@ -45,7 +45,7 @@ from backend.app.agent.tools.query_tasks import QueryTasksTool  # noqa: E402
 from backend.app.agent.tools.query_performance import QueryPerformanceTool  # noqa: E402
 from backend.app.agent.tools.export_excel import ExportExcelTool  # noqa: E402
 from backend.app.agent.tools.text_to_sql import TextToSQLTool  # noqa: E402
-from backend.app.agent.llm_provider import LLMProvider  # noqa: E402
+from backend.app.agent.llm_provider import get_llm_provider  # noqa: E402
 
 
 ALLOWED_TOOLS = [
@@ -98,7 +98,7 @@ def _build_executor(role: str, *, dry_run: bool):
                 return SimpleNamespace(content="我是dry run空回复", tool_calls=[])
         llm = _DryRunLLM()
     else:
-        llm = LLMProvider()
+        llm = get_llm_provider()
     return SafeReActExecutor(
         llm_provider=llm,
         tool_registry=reg,

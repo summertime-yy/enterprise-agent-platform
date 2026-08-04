@@ -20,6 +20,17 @@ _PERF_KEYWORDS = [
     "任务分", "工时分", "A档", "B档", "C档", "D档", "A档卓越", "D档需改进",
 ]
 
+_EXPORT_KEYWORDS = [
+    "导出", "下载", "发我文件", "导出来", "导表", "保存附件",
+    "xlsx", "excel", "Excel", "报表附件", "报表下载",
+]
+
+_SQL_KEYWORDS = [
+    "用SQL", "写SQL", "SQL查询", "sql语句", "SQL语句",
+    "自定义统计", "多表关联", "join", "JOIN",
+    "group by", "GROUP BY", "窗口函数",
+]
+
 
 def _match_performance_query(user_input: str) -> Dict[str, Any]:
     """高性能关键词匹配 → 优先强制 query_performance_report 工具调用。
@@ -67,6 +78,61 @@ def _match_performance_query(user_input: str) -> Dict[str, Any]:
         params["user_id"] = uid_match.group(0)
 
     return {"mode": "force", "params": params, "year": year, "quarter": quarter}
+
+
+def _match_export_query(user_input: str) -> Dict[str, Any]:
+    """导出关键词匹配 → 优先强制 export_excel 工具调用。
+
+    返回: {'mode': 'force'|'suggest'|'none', 'reason': str}
+      - force: 强导出意图（导出/下载/xlsx等明确文件动作词）
+      - suggest: 弱导出暗示（先查询再下载这种两段式）
+      - none: 不匹配
+    """
+    empty: Dict[str, Any] = {"mode": "none"}
+    if not user_input:
+        return empty
+    text = user_input
+    strong = False
+    weak = False
+
+    strong_kws = [
+        "导出", "下载", "发我文件", "发我xlsx", "发我excel", "保存附件",
+        "导出来", "导表", "报表附件", "报表下载", "xlsx", "excel文件",
+    ]
+    weak_kws = [
+        "再导出来", "再下载", "然后导出", "先查再导", "先查再导出",
+        "查完导出来", "查询再导出", "查完导出",
+    ]
+    if any(k in text for k in strong_kws):
+        strong = True
+    if any(k in text for k in weak_kws):
+        weak = True
+
+    if strong:
+        return {"mode": "force", "reason": "检测到明确的导出/下载文件动作"}
+    if weak:
+        return {"mode": "suggest", "reason": "检测到先查后导的两段式意图"}
+    return empty
+
+
+def _match_sql_query(user_input: str, is_admin: bool) -> Dict[str, Any]:
+    """Text-to-SQL 关键词匹配 → 管理员身份下强制优先 text_to_sql。
+
+    返回: {'mode': 'force'|'none', 'reason': str}
+    """
+    empty: Dict[str, Any] = {"mode": "none"}
+    if not user_input or not is_admin:
+        return empty
+    text = user_input
+    trigger_kws = [
+        "用SQL", "写SQL", "SQL查询", "sql语句", "SQL语句",
+        "写个SQL", "写一条SQL", "sql查", "SQL查",
+        "自定义统计", "多表关联", "join一下", "JOIN一下",
+        "窗口函数", "group by", "GROUP BY",
+    ]
+    if any(k in text for k in trigger_kws):
+        return {"mode": "force", "reason": "检测到SQL自定义查询意图 + 管理员权限"}
+    return empty
 
 
 class SafeReActExecutor:
@@ -173,42 +239,132 @@ class SafeReActExecutor:
         }
         return name_map.get(tool_name, tool_name)
 
-    def _build_routing_hint_message(self, perf_match) -> str:
-        mode = perf_match.get("mode", "none")
-        if mode not in ("force", "prompt_missing"):
+    def _build_routing_hint_message(self, perf_match, export_match, sql_match, user_input: str) -> str:
+        hints: List[str] = []
+
+        if perf_match.get("mode") in ("force", "prompt_missing"):
+            mode = perf_match["mode"]
+            lines = []
+            lines.append(f"### 绩效查询（PERF）路由启发式（mode = {mode}）")
+            lines.append("")
+            if mode == "force":
+                lines.append("检测到完整的年+季参数，建议**优先调用 query_performance_report 工具**。")
+                lines.append("")
+                lines.append("已解析参数：")
+                year = perf_match.get("year")
+                quarter = perf_match.get("quarter")
+                params = perf_match.get("params", {})
+                lines.append(f"- year = {year}")
+                lines.append(f"- quarter = {quarter}")
+                lines.append(f"- params = {json.dumps(params, ensure_ascii=False)}")
+                lines.append("")
+
+                # PERF-CONF 消解：任务完成率 / grade分布 等混合意图判断
+                task_kw = ["任务完成率", "完成率分布", "story完成", "bug数量", "任务数", "任务分布", "任务状态", "任务优先级"]
+                has_task_intent = any(k in user_input for k in task_kw)
+                perf_kw_only = ["grade分布", "A档", "B档", "C档", "D档", "综合总分", "强制分布", "工时分", "任务分", "K值"]
+                has_perf_only = any(k in user_input for k in perf_kw_only)
+
+                if has_task_intent and has_perf_only:
+                    lines.append("")
+                    lines.append("⚠️ **混合意图检测**：用户同时提到了绩效维度（grade/工时分/K值）和任务维度（任务完成率/bug数）。")
+                    lines.append("")
+                    lines.append("**判定规则（优先级从高到低）：**")
+                    lines.append("1. 如果明确提到「任务完成率」「bug 数量」「story 数量」等**任务侧指标**，请调用 **query_tasks**（视图类型 count，按状态/优先级/项目分组）。")
+                    lines.append("   - 「任务完成率」= 已完成任务数 / 总任务数，属于任务层面统计，用 query_tasks。")
+                    lines.append("2. 如果核心是「每个人的绩效得分」「grade 分布」「综合总分 K」「工时分/任务分」等**绩效侧指标**，才调用 query_performance_report。")
+                    lines.append("3. 同时有 grade分布 + 任务完成率 时，**任务完成率权重更高**，优先用 query_tasks。")
+                    lines.append("")
+
+                lines.append("请使用以上参数（或你自己从用户输入重新解析的等价参数）调用 query_performance_report。")
+                lines.append("如果 query_performance_report 返回错误，再考虑调用其他工具。")
+            elif mode == "prompt_missing":
+                lines.append("检测到绩效关键词，但缺少**必填参数**，建议先向用户追问以下缺失项：")
+                lines.append("")
+                for h in perf_match.get("hints", []):
+                    lines.append(f"- **{h}**")
+                lines.append("")
+                lines.append("追问示例格式：`2025年Q1 后端开发部 绩效考核情况`")
+            hints.append("\n".join(lines))
+
+        if export_match.get("mode") in ("force", "suggest"):
+            mode = export_match["mode"]
+            lines = []
+            lines.append(f"### 导出（EXPORT）路由启发式（mode = {mode}）")
+            lines.append("")
+            lines.append(f"判定依据：{export_match.get('reason', '')}")
+            lines.append("")
+            if mode == "force":
+                lines.append("**【强指令】用户明确要求生成文件并下载/导出，必须第一步就调用 export_excel 工具。**")
+                lines.append("")
+
+                data_type_hint = "tasks"
+                if any(k in user_input for k in ["工时", "考勤", "工时分布", "工时汇总", "打卡"]):
+                    data_type_hint = "worklogs"
+                elif any(k in user_input for k in ["人员", "员工", "花名册", "名单", "职级分布", "人员档案"]):
+                    data_type_hint = "employees"
+                elif any(k in user_input for k in ["绩效", "考核", "评级", "grade", "总分K", "K值", "A档", "B档", "C档", "D档", "KPI"]):
+                    data_type_hint = "performance"
+                elif any(k in user_input for k in ["任务", "JIRA", "jira", "bug", "story", "issue", "待办"]):
+                    data_type_hint = "tasks"
+
+                lines.append(f"**MUST: data_type = `{data_type_hint}`**")
+                lines.append("")
+                lines.append("export_excel 参数：")
+                lines.append("- `data_type`（必填）：已建议如上")
+                lines.append("- `period_start` / `period_end`：工时/任务类必填 YYYY-MM-DD")
+                lines.append("- `year` / `quarter`：绩效类必填（如 2025, Q1）")
+                lines.append("- `dept`：可选，部门筛选")
+                lines.append("- `sort_by`：绩效排序方式，`dept_grade`=按部门+按评级（默认），`total`=按总分降序")
+                lines.append("- `report_type`：已废弃，不要传")
+                lines.append("")
+                lines.append("**DO NOT：禁止先调用 query_* 工具再导出，必须直接一步调用 export_excel。**")
+            else:
+                lines.append("检测到「先查再导」意图，请先调用查询工具获取数据，再调用 export_excel 生成文件。")
+            hints.append("\n".join(lines))
+
+        if sql_match.get("mode") == "force":
+            lines = []
+            lines.append("### Text-to-SQL 路由启发式（mode = force）")
+            lines.append("")
+            lines.append(f"判定依据：{sql_match.get('reason', '')}")
+            lines.append("")
+
+            perf_kw_in_sql = ["综合总分", "K值", "强制分布", "A档", "B档", "C档", "D档",
+                              "grade", "绩效", "考核", "任务分", "工时分"]
+            has_perf_context = any(k in user_input for k in perf_kw_in_sql)
+
+            if has_perf_context:
+                lines.append("⚠️ **混合意图检测**：用户同时提到了「SQL」和「绩效相关指标（K值/综合总分/grade等）」。")
+                lines.append("")
+                lines.append("**判定规则（优先级从高到低）：**")
+                lines.append("1. 如果核心目标是**查询绩效数据/排名/分布**（如「各部门K值」「各部门grade分布」），只是随口提到\"用SQL\"，请**优先调用 query_performance_report**（专用工具，结果更准确）。")
+                lines.append("   - 关键词权重：「K值」「综合总分」「grade分布」「A档B档C档D档」 > 「SQL」「用SQL」")
+                lines.append("2. 如果明确是「练习SQL」「需要SQL语句」「想直接看原始表数据」「自定义多表 join」等 SQL 原生意图，才调用 **text_to_sql**。")
+                lines.append("")
+            else:
+                lines.append("用户明确要求**用 SQL / 自定义统计 / 多表关联**查询，且当前为管理员权限。")
+                lines.append("")
+                lines.append("请**直接调用 text_to_sql 工具**，参数 `question` 填入用户的自然语言查询原句。")
+                lines.append("")
+
+            lines.append("text_to_sql 可访问表：")
+            lines.append("- `employees`：员工表（user_id, user_name, dept_lv1, dept_lv2, user_type_name, big_level, job_function, hire_date）")
+            lines.append("- `worklogs`：工时表（worklog_id, author_id, issue_key, project_name, time_spent_hours, work_date, dept_lv2）")
+            lines.append("- `jira_tasks`：任务表（issue_id, issue_key, project_name, assignee_id, assignee_name, assignee_dept, summary, issuetype_name, priority_name, issuestatus_name, timespent_hours, created, duedate）")
+            lines.append("- `performance_review_forms`：绩效表（user_id, year, quarter, task_completion_rate, difficulty_coef, quality_efficiency_coef, extra_task_score, grade)")
+            lines.append("- `monthly_attendances`：月考勤表（user_id, ym, work_hours_avg_day, attendance_days）")
+            lines.append("")
+            lines.append("**重要：直接调用工具，不要先输出权限确认等文字。**")
+            hints.append("\n".join(lines))
+
+        if not hints:
             return ""
-        lines = []
-        lines.append("## 路由启发式（Routine Heuristic）")
-        lines.append("")
-        lines.append(f"当前用户输入疑似**绩效考核查询**请求（mode = {mode}）。")
-        lines.append("")
-        if mode == "force":
-            lines.append("检测到完整的年+季参数，建议**优先调用 query_performance_report 工具**。")
-            lines.append("")
-            lines.append("已解析参数：")
-            year = perf_match.get("year")
-            quarter = perf_match.get("quarter")
-            params = perf_match.get("params", {})
-            lines.append(f"- year = {year}")
-            lines.append(f"- quarter = {quarter}")
-            lines.append(f"- params = {json.dumps(params, ensure_ascii=False)}")
-            lines.append("")
-            lines.append("请使用以上参数（或你自己从用户输入重新解析的等价参数）调用 query_performance_report。")
-            lines.append("如果 query_performance_report 返回错误，再考虑调用其他工具。")
-        elif mode == "prompt_missing":
-            lines.append("检测到绩效关键词，但缺少**必填参数**，建议先向用户追问以下缺失项：")
-            lines.append("")
-            hints = perf_match.get("hints", [])
-            for h in hints:
-                lines.append(f"- **{h}**")
-            lines.append("")
-            lines.append("追问示例格式：`2025年Q1 后端开发部 绩效考核情况`")
-            lines.append("")
-            lines.append("**注意**：这只是路由启发式，并非强制指令。")
-            lines.append("如果你从上下文中推断出缺失参数，也可以直接补全并调用工具。")
-        lines.append("")
-        lines.append("—— Pre-flight Hint（系统注入，不影响你按实际情况自由选择工具）")
-        return "\n".join(lines)
+
+        header = "## 路由启发式（Routine Heuristic / Pre-flight Hint）\n"
+        header += "\n以下为系统注入的路由建议，优先级从上到下递减。请优先采纳 top 建议。\n"
+        footer = "\n\n—— Pre-flight Hint（系统注入，不影响你按实际情况自由选择工具；若判断明显不合理可忽略）"
+        return header + "\n\n---\n\n".join(hints) + footer
 
     async def run(self, user_input: str) -> AsyncGenerator[Dict[str, Any], None]:
         # 输入侧护栏检查
@@ -224,12 +380,29 @@ class SafeReActExecutor:
 
         iteration = 0
 
+        is_admin = self.permission_scope.role == "admin"
         perf_match = _match_performance_query(user_input)
-        if perf_match["mode"] != "none":
-            hint_text = self._build_routing_hint_message(perf_match)
+        export_match = _match_export_query(user_input)
+        sql_match = _match_sql_query(user_input, is_admin)
+
+        if any(m.get("mode") != "none" for m in [perf_match, export_match, sql_match]):
+            hint_text = self._build_routing_hint_message(perf_match, export_match, sql_match, user_input)
             self.context.add_system_addition(hint_text)
-            truncated = hint_text if len(hint_text) <= 180 else hint_text[:180] + "..."
+            truncated = hint_text if len(hint_text) <= 200 else hint_text[:200] + "..."
             yield {"type": "thought", "content": f"[Pre-flight Hint] 路由启发式已注入 context: {truncated}"}
+
+        def _to_text(obj: Any) -> str:
+            """Convert tool result to plain text for final LLM summary fallback."""
+            if obj is None:
+                return ""
+            if isinstance(obj, str):
+                return obj
+            try:
+                return json.dumps(obj, ensure_ascii=False, indent=2)
+            except Exception:
+                return str(obj)
+
+        buffered_tool_results_text: List[str] = []
 
         while iteration < self.max_iterations:
             iteration += 1
@@ -240,7 +413,21 @@ class SafeReActExecutor:
 
                 tool_schemas = self.tool_registry.get_all_schemas()
                 messages = self.context.get_messages()
-                response = await self.llm.chat(messages, tools=tool_schemas)
+                try:
+                    response = await self.llm.chat(messages, tools=tool_schemas)
+                except Exception as llm_err:
+                    # LLM调用失败，如果已有工具结果，直接基于已有结果输出摘要
+                    if buffered_tool_results_text:
+                        combined_text = "\n\n".join(buffered_tool_results_text)
+                        fallback_summary = (
+                            f"以下是已查询到的数据（LLM二次生成失败，展示原始结果摘要）：\n\n{combined_text}"
+                        )
+                        for char in fallback_summary:
+                            yield {"type": "content", "content": char}
+                            await asyncio.sleep(0.005)
+                        yield {"type": "done"}
+                        return
+                    raise llm_err
 
                 if response.tool_calls:
                     # 输出思考内容
@@ -257,18 +444,18 @@ class SafeReActExecutor:
                             "params": tool_call.arguments
                         }
 
-                        is_allowed, reason = self.execution_guard.check_tool_call(
+                        is_allowed, guard_reason = self.execution_guard.check_tool_call(
                             tool_call.name, tool_call.arguments
                         )
 
                         if not is_allowed:
-                            yield {"type": "tool_result", "tool": tool_call.name, "status": "error", "result": reason}
+                            yield {"type": "tool_result", "tool": tool_call.name, "status": "error", "result": guard_reason}
                             self.context.add_assistant_message(
                                 content=response.content or "",
                                 tool_calls=[{"id": tool_call.id, "name": tool_call.name, "arguments": tool_call.arguments}]
                             )
                             self.context.add_tool_result(tool_call.id, tool_call.name,
-                                                        json.dumps({"error": reason}, ensure_ascii=False))
+                                                        json.dumps({"error": guard_reason}, ensure_ascii=False))
                             continue
 
                         result = self.tool_registry.execute(tool_call.name, tool_call.arguments)
@@ -293,6 +480,11 @@ class SafeReActExecutor:
                         wrapped_result = self.input_guard.wrap_tool_result(result_str)
                         self.context.add_tool_result(tool_call.id, tool_call.name, wrapped_result)
 
+                        if result.success and result.data is not None:
+                            buffered_tool_results_text.append(
+                                f"[{tool_display}] {result_summary}\n{_to_text(result.data)}"
+                            )
+
                     continue
 
                 else:
@@ -312,6 +504,17 @@ class SafeReActExecutor:
             except Exception as e:
                 import traceback
                 traceback.print_exc()
+                # 兜底：如果已有工具结果，直接输出原始结果摘要
+                if buffered_tool_results_text:
+                    combined_text = "\n\n".join(buffered_tool_results_text)
+                    fallback_summary = (
+                        f"[兜底] 生成最终文字时出错: {str(e)}\n以下是已查询到的原始数据：\n\n{combined_text}"
+                    )
+                    for char in fallback_summary:
+                        yield {"type": "content", "content": char}
+                        await asyncio.sleep(0.005)
+                    yield {"type": "done"}
+                    return
                 yield {"type": "error", "message": f"处理出错: {str(e)}"}
                 return
 
@@ -341,6 +544,17 @@ class SafeReActExecutor:
         except Exception as e:
             import traceback
             traceback.print_exc()
+            # 兜底：如果已有工具结果，直接输出原始结果摘要
+            if buffered_tool_results_text:
+                combined_text = "\n\n".join(buffered_tool_results_text)
+                fallback_summary = (
+                    f"[兜底] 达到最大轮次且最终生成失败: {str(e)}\n以下是已查询到的原始数据：\n\n{combined_text}"
+                )
+                for char in fallback_summary:
+                    yield {"type": "content", "content": char}
+                    await asyncio.sleep(0.005)
+                yield {"type": "done"}
+                return
             yield {"type": "error", "message": f"处理出错: {str(e)}"}
             return
 

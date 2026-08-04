@@ -51,3 +51,30 @@ logs/
 # Temp files
 tmp/
 temp/
+
+# Generated reports
+backend/data/generated_reports/
+
+# Agent workspace (temporary working files)
+agent_workspace/
+backend/agent_workspace/
+
+# Project tracker & docs (working files)
+PROJECT_TRACKER.md
+PROJECT_TRACKER.xlsx
+
+# CSV data files that may contain sensitive info
+# Keep core data CSVs (employees, worklogs, jira_tasks) tracked
+# Generated reports and temp CSVs are ignored
+backend/data/generated_reports/
+
+# Test data
+backend/tests/data/
+
+# Frontend build
+frontend/dist/
+
+# Root-level temp dirs
+/docs/
+/scripts/
+/data/

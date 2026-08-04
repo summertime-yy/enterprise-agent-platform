@@ -74,4 +74,16 @@ export const api = {
     const token = localStorage.getItem('token')
     window.open(`/api/export/hours?${query}&token=${token}`, '_blank')
   },
+
+  // Performance
+  getPerformanceReport: (params) => {
+    const query = buildQueryString(params)
+    return request(`/api/performance/report?${query}`)
+  },
+
+  exportPerformance: (params) => {
+    const query = buildQueryString(params)
+    const token = localStorage.getItem('token')
+    window.open(`/api/performance/export?${query}&token=${token}`, '_blank')
+  },
 }

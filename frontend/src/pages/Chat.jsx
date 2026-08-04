@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCircle, Plus, ChevronDown, ChevronRight, Sparkles } from 'lucide-react'
+import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCircle, Plus, ChevronDown, ChevronRight, Sparkles, Download, FileText } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -16,6 +16,24 @@ export default function Chat() {
   const inputRef = useRef(null)
   const eventSourceRef = useRef(null)
   const streamEndedRef = useRef(false)
+
+  const pad2 = (n) => String(n).padStart(2, '0')
+  const today = new Date()
+  const yyyy = today.getFullYear()
+  const mm = today.getMonth()
+  const currentMonthStart = `${yyyy}-${pad2(mm + 1)}-01`
+  const currentMonthEnd = new Date(yyyy, mm + 1, 0)
+  const currentMonthEndStr = `${yyyy}-${pad2(mm + 1)}-${pad2(currentMonthEnd.getDate())}`
+
+  const suggestions = [
+    {
+      label: '查看本月各部门工时分布',
+      text: `查看本月各部门工时分布，时间段从 ${currentMonthStart} 到 ${currentMonthEndStr}，视图按部门汇总（query_worklogs: view_type=summary, period_start=${currentMonthStart}, period_end=${currentMonthEndStr}）。`
+    },
+    { label: '查询后端开发部有多少人', text: '查询后端开发部有多少人，按部门筛选后端开发部，视图类型为统计(count)（query_employees: dept=后端开发部, view_type=count）。' },
+    { label: '统计进行中的任务数量', text: '统计进行中的任务数量，筛选状态为进行中，视图类型为统计(count)（query_tasks: status=进行中, view_type=count）。' },
+    { label: '查看全公司人员名单', text: '查看全公司人员名单，视图类型为列表(list)（query_employees: view_type=list）。' }
+  ]
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -236,16 +254,32 @@ export default function Chat() {
     }))
   }
 
-  const suggestions = [
-    '查看本月各部门工时分布',
-    '查询后端开发部有多少人',
-    '统计进行中的任务数量',
-    '导出第一季度工时报表'
-  ]
-
   // CoT 推理过程面板（可折叠）
   const CotPanel = ({ steps, isStreaming }) => {
     const [expanded, setExpanded] = useState(false)
+
+    const handleDownloadFile = (result) => {
+      if (!result?.file_content_base64) return
+      try {
+        const byteCharacters = atob(result.file_content_base64)
+        const byteNumbers = new Array(byteCharacters.length)
+        for (let i = 0; i < byteCharacters.length; i++) {
+          byteNumbers[i] = byteCharacters.charCodeAt(i)
+        }
+        const byteArray = new Uint8Array(byteNumbers)
+        const blob = new Blob([byteArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = result.filename || 'export.xlsx'
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        URL.revokeObjectURL(url)
+      } catch (err) {
+        console.error('下载文件失败:', err)
+      }
+    }
 
     // 统计信息
     const totalSteps = steps.length
@@ -409,6 +443,28 @@ export default function Chat() {
                     </div>
                   </div>
                 )}
+                {step.result?.file_content_base64 && (
+                  <div className="pt-2 border-t border-gray-100">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-xs text-gray-600">
+                        <FileText size={14} className="text-green-600" />
+                        <span className="font-medium">{step.result.filename || '导出文件'}</span>
+                        {step.result.file_size && (
+                          <span className="text-gray-400">
+                            {(step.result.file_size / 1024).toFixed(1)} KB
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => handleDownloadFile(step.result)}
+                        className="flex items-center gap-1 px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-md transition-colors"
+                      >
+                        <Download size={12} />
+                        下载文件
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -501,10 +557,10 @@ export default function Chat() {
               {suggestions.map((s, i) => (
                 <button
                   key={i}
-                  onClick={() => setInput(s)}
+                  onClick={() => setInput(s.text)}
                   className="p-4 text-left bg-white border border-gray-200 rounded-xl hover:border-primary-300 hover:bg-primary-50 transition group"
                 >
-                  <div className="text-sm text-gray-700 group-hover:text-primary-600">{s}</div>
+                  <div className="text-sm text-gray-700 group-hover:text-primary-600">{s.label}</div>
                 </button>
               ))}
             </div>
@@ -551,6 +607,71 @@ export default function Chat() {
                       )}
                     </div>
                   )}
+
+                  {/* 导出文件下载卡片 */}
+                  {msg.role === 'assistant' && msg.steps && (() => {
+                    const exportSteps = msg.steps.filter(
+                      s => s.type === 'tool_call' && s.result?.file_content_base64
+                    )
+                    if (exportSteps.length === 0) return null
+
+                    const handleDownload = (result) => {
+                      if (!result?.file_content_base64) return
+                      try {
+                        const byteCharacters = atob(result.file_content_base64)
+                        const byteNumbers = new Array(byteCharacters.length)
+                        for (let i = 0; i < byteCharacters.length; i++) {
+                          byteNumbers[i] = byteCharacters.charCodeAt(i)
+                        }
+                        const byteArray = new Uint8Array(byteNumbers)
+                        const blob = new Blob([byteArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+                        const url = URL.createObjectURL(blob)
+                        const a = document.createElement('a')
+                        a.href = url
+                        a.download = result.filename || 'export.xlsx'
+                        document.body.appendChild(a)
+                        a.click()
+                        document.body.removeChild(a)
+                        URL.revokeObjectURL(url)
+                      } catch (err) {
+                        console.error('下载文件失败:', err)
+                      }
+                    }
+
+                    return (
+                      <div className="mt-3 space-y-2">
+                        {exportSteps.map((step, i) => (
+                          <div
+                            key={i}
+                            className="flex items-center justify-between px-4 py-3 bg-green-50 border border-green-200 rounded-xl"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 bg-green-500 rounded-lg flex items-center justify-center flex-shrink-0">
+                                <FileText size={18} className="text-white" />
+                              </div>
+                              <div>
+                                <div className="text-sm font-medium text-gray-800">
+                                  {step.result.filename || '导出文件'}
+                                </div>
+                                <div className="text-xs text-gray-500 mt-0.5">
+                                  Excel 文件
+                                  {step.result.file_size && ` · ${(step.result.file_size / 1024).toFixed(1)} KB`}
+                                  {step.result.total && ` · ${step.result.total} 条数据`}
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => handleDownload(step.result)}
+                              className="flex items-center gap-1.5 px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-lg transition-colors shadow-sm"
+                            >
+                              <Download size={16} />
+                              下载
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  })()}
 
                   {/* 如果没有内容且在加载中，显示思考中 */}
                   {!msg.content && msg.isStreaming && (
