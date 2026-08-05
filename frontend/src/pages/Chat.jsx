@@ -1,7 +1,8 @@
 import { useState, useRef, useEffect } from 'react'
-import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCircle, Plus, ChevronDown, ChevronRight, Sparkles, Download, FileText } from 'lucide-react'
+import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCircle, Plus, ChevronDown, ChevronRight, Sparkles, Download, FileText, ThumbsUp, ThumbsDown, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { api } from '../utils/api'
 
 // 开发环境直接连后端，避免Vite代理SSE问题
 const API_BASE = import.meta.env.DEV ? 'http://localhost:8080' : ''
@@ -12,10 +13,14 @@ export default function Chat() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [conversationId, setConversationId] = useState(null)
+  const [conversations, setConversations] = useState([])
+  const [conversationsLoading, setConversationsLoading] = useState(true)
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
   const eventSourceRef = useRef(null)
   const streamEndedRef = useRef(false)
+  const retryCountRef = useRef(0)
+  const retryTimerRef = useRef(null)
 
   const pad2 = (n) => String(n).padStart(2, '0')
   const today = new Date()
@@ -45,11 +50,203 @@ export default function Chat() {
 
   useEffect(() => {
     return () => {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
       if (eventSourceRef.current) {
         eventSourceRef.current.close()
       }
     }
   }, [])
+
+  const fetchConversations = async () => {
+    try {
+      const data = await api.getConversations()
+      setConversations(data || [])
+    } catch (err) {
+      console.error('获取会话列表失败:', err)
+    } finally {
+      setConversationsLoading(false)
+    }
+  }
+
+  // 反馈相关
+  const [feedbackState, setFeedbackState] = useState({})  // { [msgId]: 'thumbs_up' | 'thumbs_down' }
+  const [feedbackPanelMsgId, setFeedbackPanelMsgId] = useState(null)
+  const [feedbackCategory, setFeedbackCategory] = useState('')
+  const [feedbackComment, setFeedbackComment] = useState('')
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false)
+
+  const feedbackCategories = [
+    { value: 'answer_wrong', label: '回答错误' },
+    { value: 'hallucination', label: '内容幻觉' },
+    { value: 'irrelevant', label: '答非所问' },
+    { value: 'too_slow', label: '响应太慢' },
+    { value: 'other', label: '其他问题' },
+  ]
+
+  const handleQuickFeedback = async (msg, rating) => {
+    const currentRating = feedbackState[msg.id]
+    if (currentRating === rating) {
+      // 取消反馈
+      setFeedbackState(prev => {
+        const next = { ...prev }
+        delete next[msg.id]
+        return next
+      })
+      return
+    }
+
+    if (rating === 'thumbs_up') {
+      // 点赞直接提交
+      try {
+        setFeedbackSubmitting(true)
+        await api.submitFeedback({
+          rating,
+          message_id: typeof msg.id === 'number' ? msg.id : null,
+          conversation_id: null,
+        })
+        setFeedbackState(prev => ({ ...prev, [msg.id]: rating }))
+      } catch (err) {
+        console.error('提交反馈失败:', err)
+      } finally {
+        setFeedbackSubmitting(false)
+      }
+    } else {
+      // 点踩打开反馈面板
+      setFeedbackPanelMsgId(msg.id)
+      setFeedbackCategory('')
+      setFeedbackComment('')
+    }
+  }
+
+  const submitNegativeFeedback = async () => {
+    if (!feedbackPanelMsgId) return
+    try {
+      setFeedbackSubmitting(true)
+      const msg = messages.find(m => m.id === feedbackPanelMsgId)
+      await api.submitFeedback({
+        rating: 'thumbs_down',
+        message_id: typeof feedbackPanelMsgId === 'number' ? feedbackPanelMsgId : null,
+        conversation_id: null,
+        category: feedbackCategory || undefined,
+        comment: feedbackComment.trim() || undefined,
+      })
+      setFeedbackState(prev => ({ ...prev, [feedbackPanelMsgId]: 'thumbs_down' }))
+      setFeedbackPanelMsgId(null)
+    } catch (err) {
+      console.error('提交反馈失败:', err)
+    } finally {
+      setFeedbackSubmitting(false)
+    }
+  }
+
+  useEffect(() => {
+    fetchConversations()
+  }, [])
+
+  useEffect(() => {
+    const handleNewChat = () => startNewChat()
+    const handleSelect = (e) => handleSelectConversation(e.detail.sessionId)
+    const handleDeleted = (e) => {
+      setConversations((prev) => prev.filter((c) => c.session_id !== e.detail.sessionId))
+      if (e.detail.sessionId === conversationId) startNewChat()
+    }
+    const handleRenamed = (e) => {
+      setConversations((prev) =>
+        prev.map((c) => c.session_id === e.detail.sessionId ? { ...c, title: e.detail.title } : c)
+      )
+    }
+    window.addEventListener('new-chat-requested', handleNewChat)
+    window.addEventListener('select-conversation-requested', handleSelect)
+    window.addEventListener('conversation-deleted', handleDeleted)
+    window.addEventListener('conversation-renamed', handleRenamed)
+    return () => {
+      window.removeEventListener('new-chat-requested', handleNewChat)
+      window.removeEventListener('select-conversation-requested', handleSelect)
+      window.removeEventListener('conversation-deleted', handleDeleted)
+      window.removeEventListener('conversation-renamed', handleRenamed)
+    }
+  }, [conversationId])
+
+  const handleSelectConversation = async (sessionId) => {
+    if (sessionId === conversationId) return
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close()
+      eventSourceRef.current = null
+    }
+    setLoading(false)
+    setError('')
+    try {
+      const msgs = await api.getConversationMessages(sessionId)
+      const formattedMessages = msgs
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
+        .map((m) => {
+          const steps = []
+          if (m.role === 'assistant' && m.thinking) {
+            steps.push({
+              id: `step-history-${m.id}`,
+              type: 'thinking',
+              status: 'done',
+              content: m.thinking,
+            })
+          }
+          if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+            m.tool_calls.forEach((tc, idx) => {
+              steps.push({
+                id: `tool-history-${m.id}-${idx}`,
+                type: 'tool_call',
+                tool: tc.name,
+                toolDisplay: tc.name,
+                params: tc.arguments,
+                status: 'done',
+              })
+            })
+          }
+          return {
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            thought: m.thinking || '',
+            steps,
+            isStreaming: false,
+            isThinking: false,
+          }
+        })
+      setMessages(formattedMessages)
+      setConversationId(sessionId)
+      setInput('')
+    } catch (err) {
+      console.error('加载会话消息失败:', err)
+      setError('加载会话失败，请重试')
+    }
+  }
+
+  const handleDeleteConversation = async (sessionId) => {
+    try {
+      await api.deleteConversation(sessionId)
+      setConversations((prev) => prev.filter((c) => c.session_id !== sessionId))
+      if (sessionId === conversationId) {
+        startNewChat()
+      }
+    } catch (err) {
+      console.error('删除会话失败:', err)
+      setError('删除会话失败，请重试')
+    }
+  }
+
+  const handleRenameConversation = async (sessionId, newTitle) => {
+    try {
+      await api.renameConversation(sessionId, newTitle)
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.session_id === sessionId ? { ...c, title: newTitle } : c
+        )
+      )
+    } catch (err) {
+      console.error('重命名会话失败:', err)
+      setError('重命名会话失败，请重试')
+    }
+  }
 
   const startNewChat = () => {
     if (eventSourceRef.current) {
@@ -72,17 +269,17 @@ export default function Chat() {
     setLoading(true)
     setError('')
     streamEndedRef.current = false
+    retryCountRef.current = 0
+    clearTimeout(retryTimerRef.current)
+    retryTimerRef.current = null
 
-    // 关闭之前的连接
     if (eventSourceRef.current) {
       eventSourceRef.current.close()
       eventSourceRef.current = null
     }
 
-    // 添加用户消息
     setMessages(prev => [...prev, { role: 'user', content: userMessage }])
 
-    // 添加空的助手消息
     const assistantMsgId = Date.now()
     setMessages(prev => [...prev, {
       id: assistantMsgId,
@@ -94,31 +291,27 @@ export default function Chat() {
       isThinking: true
     }])
 
-    // 使用EventSource连接SSE（GET请求，更稳定）
-    try {
+    const buildSseUrl = () => {
       const token = localStorage.getItem('token')
-      const encodedMessage = encodeURIComponent(userMessage)
-      let url = `${API_BASE}/api/chat/stream?message=${encodedMessage}`
-
-      // 如果有会话ID，带上
+      const enc = encodeURIComponent(userMessage)
+      let u = `${API_BASE}/api/chat/stream?message=${enc}`
       if (conversationId) {
-        url += `&conversation_id=${encodeURIComponent(conversationId)}`
+        u += `&conversation_id=${encodeURIComponent(conversationId)}`
       }
+      u += `&token=${token}`
+      return u
+    }
 
-      // 由于EventSource不支持自定义header，我们用query参数传token
-      const sseUrl = `${url}&token=${token}`
-
-      const eventSource = new EventSource(sseUrl)
-      eventSourceRef.current = eventSource
-
+    const bindEventSource = (eventSource) => {
       eventSource.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data)
           handleStreamEvent(assistantMsgId, data)
-
-          // 如果是结束事件，关闭连接
           if (data.type === 'done' || data.type === 'error') {
             streamEndedRef.current = true
+            retryCountRef.current = 0
+            clearTimeout(retryTimerRef.current)
+            retryTimerRef.current = null
             eventSource.close()
             eventSourceRef.current = null
             setLoading(false)
@@ -127,27 +320,48 @@ export default function Chat() {
             ))
             inputRef.current?.focus()
           }
-        } catch (err) {
-          console.error('Parse error:', err)
+        } catch (parseErr) {
+          console.error('Parse error:', parseErr)
+        } finally {
+          if (streamEndedRef.current) {
+            setLoading(false)
+          }
         }
       }
 
-      eventSource.onerror = (err) => {
-        // 如果是正常结束后触发的error，忽略
-        if (streamEndedRef.current) {
-          return
-        }
-
-        console.error('SSE error:', err)
-        setError('连接断开，请重试')
+      eventSource.onerror = () => {
+        if (streamEndedRef.current) return
+        clearTimeout(retryTimerRef.current)
         setLoading(false)
         setMessages(prev => prev.map(m =>
           m.id === assistantMsgId ? { ...m, isStreaming: false, isThinking: false } : m
         ))
-        if (eventSource.readyState === EventSource.CLOSED) {
+        if (retryCountRef.current < 3) {
+          const delay = Math.pow(2, retryCountRef.current) * 1000
+          retryCountRef.current += 1
+          retryTimerRef.current = setTimeout(() => {
+            try {
+              const newEs = new EventSource(buildSseUrl())
+              eventSourceRef.current = newEs
+              bindEventSource(newEs)
+            } catch (retryErr) {
+              console.error('SSE retry create failed:', retryErr)
+            }
+          }, delay)
+        } else {
+          retryCountRef.current = 0
+          eventSource.close()
           eventSourceRef.current = null
+          setError('连接断开，请重试')
         }
       }
+    }
+
+    try {
+      const sseUrl = buildSseUrl()
+      const eventSource = new EventSource(sseUrl)
+      eventSourceRef.current = eventSource
+      bindEventSource(eventSource)
     } catch (err) {
       console.error('Chat error:', err)
       setError(err.message || '连接失败')
@@ -167,6 +381,7 @@ export default function Chat() {
       switch (event.type) {
         case 'conversation_id':
           setConversationId(event.conversation_id)
+          fetchConversations()
           return m
 
         case 'thinking':
@@ -246,7 +461,8 @@ export default function Chat() {
           return { ...m, content: `处理出错: ${event.message || '未知错误'}`, isStreaming: false, isThinking: false }
 
         case 'done':
-          return { ...m, isStreaming: false, isThinking: false }
+          fetchConversations()
+          return { ...m, isStreaming: false, isThinking: false, id: event.message_id || m.id }
 
         default:
           return m
@@ -545,180 +761,268 @@ export default function Chat() {
 
       {/* 消息区 */}
       <div className="flex-1 overflow-y-auto px-6 py-4">
-        {messages.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center">
-            <div className="w-16 h-16 bg-primary-100 rounded-2xl flex items-center justify-center mb-4">
-              <Bot size={32} className="text-primary-600" />
-            </div>
-            <h2 className="text-xl font-semibold text-gray-800 mb-2">你好，我是数据分析助手</h2>
-            <p className="text-gray-500 mb-8">我可以帮你查询工时、人员、任务等数据</p>
-            
-            <div className="grid grid-cols-2 gap-3 w-full max-w-lg">
-              {suggestions.map((s, i) => (
-                <button
-                  key={i}
-                  onClick={() => setInput(s.text)}
-                  className="p-4 text-left bg-white border border-gray-200 rounded-xl hover:border-primary-300 hover:bg-primary-50 transition group"
-                >
-                  <div className="text-sm text-gray-700 group-hover:text-primary-600">{s.label}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="max-w-3xl mx-auto space-y-6">
-            {messages.map((msg, idx) => (
-              <div key={idx} className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : ''}`}>
-                {msg.role === 'assistant' && (
-                  <div className="w-9 h-9 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
-                    <Bot size={18} className="text-primary-600" />
-                  </div>
-                )}
-                <div className={`max-w-[85%] ${msg.role === 'user' ? 'order-first' : ''}`}>
-                  {/* CoT 推理过程 - 默认折叠 */}
-                  {msg.role === 'assistant' && msg.steps && msg.steps.length > 0 && (
-                    <CotPanel steps={msg.steps} isStreaming={msg.isStreaming} />
-                  )}
+          {messages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center">
+              <div className="w-16 h-16 bg-primary-100 rounded-2xl flex items-center justify-center mb-4">
+                <Bot size={32} className="text-primary-600" />
+              </div>
+              <h2 className="text-xl font-semibold text-gray-800 mb-2">你好，我是数据分析助手</h2>
+              <p className="text-gray-500 mb-8">我可以帮你查询工时、人员、任务等数据</p>
 
-                  {/* 消息内容 - Markdown渲染 */}
-                  {msg.content && (
-                    <div className={`px-4 py-3 rounded-2xl ${
-                      msg.role === 'user'
-                        ? 'bg-primary-600 text-white'
-                        : 'bg-white border border-gray-200 text-gray-800'
-                    }`}>
-                      {msg.role === 'assistant' ? (
-                        <div className="chat-markdown">
-                          <ReactMarkdown
-                            remarkPlugins={[remarkGfm]}
-                            components={markdownComponents}
-                          >
-                            {msg.content}
-                          </ReactMarkdown>
-                          {msg.isStreaming && (
-                            <span className="inline-block w-2 h-4 bg-gray-400 ml-1 animate-pulse align-middle" />
-                          )}
-                        </div>
-                      ) : (
-                        <>
-                          {msg.content}
-                          {msg.isStreaming && <span className="inline-block w-2 h-4 bg-white/50 ml-1 animate-pulse" />}
-                        </>
-                      )}
+              <div className="grid grid-cols-2 gap-3 w-full max-w-lg">
+                {suggestions.map((s, i) => (
+                  <button
+                    key={i}
+                    onClick={() => setInput(s.text)}
+                    className="p-4 text-left bg-white border border-gray-200 rounded-xl hover:border-primary-300 hover:bg-primary-50 transition group"
+                  >
+                    <div className="text-sm text-gray-700 group-hover:text-primary-600">{s.label}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="max-w-3xl mx-auto space-y-6">
+              {messages.map((msg, idx) => (
+                <div key={idx} className={`flex gap-3 ${msg.role === 'user' ? 'justify-end' : ''}`}>
+                  {msg.role === 'assistant' && (
+                    <div className="w-9 h-9 rounded-full bg-primary-100 flex items-center justify-center flex-shrink-0">
+                      <Bot size={18} className="text-primary-600" />
                     </div>
                   )}
+                  <div className={`max-w-[85%] ${msg.role === 'user' ? 'order-first' : ''}`}>
+                    {/* CoT 推理过程 - 默认折叠 */}
+                    {msg.role === 'assistant' && msg.steps && msg.steps.length > 0 && (
+                      <CotPanel steps={msg.steps} isStreaming={msg.isStreaming} />
+                    )}
 
-                  {/* 导出文件下载卡片 */}
-                  {msg.role === 'assistant' && msg.steps && (() => {
-                    const exportSteps = msg.steps.filter(
-                      s => s.type === 'tool_call' && s.result?.file_content_base64
-                    )
-                    if (exportSteps.length === 0) return null
-
-                    const handleDownload = (result) => {
-                      if (!result?.file_content_base64) return
-                      try {
-                        const byteCharacters = atob(result.file_content_base64)
-                        const byteNumbers = new Array(byteCharacters.length)
-                        for (let i = 0; i < byteCharacters.length; i++) {
-                          byteNumbers[i] = byteCharacters.charCodeAt(i)
-                        }
-                        const byteArray = new Uint8Array(byteNumbers)
-                        const blob = new Blob([byteArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
-                        const url = URL.createObjectURL(blob)
-                        const a = document.createElement('a')
-                        a.href = url
-                        a.download = result.filename || 'export.xlsx'
-                        document.body.appendChild(a)
-                        a.click()
-                        document.body.removeChild(a)
-                        URL.revokeObjectURL(url)
-                      } catch (err) {
-                        console.error('下载文件失败:', err)
-                      }
-                    }
-
-                    return (
-                      <div className="mt-3 space-y-2">
-                        {exportSteps.map((step, i) => (
-                          <div
-                            key={i}
-                            className="flex items-center justify-between px-4 py-3 bg-green-50 border border-green-200 rounded-xl"
-                          >
-                            <div className="flex items-center gap-3">
-                              <div className="w-10 h-10 bg-green-500 rounded-lg flex items-center justify-center flex-shrink-0">
-                                <FileText size={18} className="text-white" />
-                              </div>
-                              <div>
-                                <div className="text-sm font-medium text-gray-800">
-                                  {step.result.filename || '导出文件'}
-                                </div>
-                                <div className="text-xs text-gray-500 mt-0.5">
-                                  Excel 文件
-                                  {step.result.file_size && ` · ${(step.result.file_size / 1024).toFixed(1)} KB`}
-                                  {step.result.total && ` · ${step.result.total} 条数据`}
-                                </div>
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => handleDownload(step.result)}
-                              className="flex items-center gap-1.5 px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-lg transition-colors shadow-sm"
+                    {/* 消息内容 - Markdown渲染 */}
+                    {msg.content && (
+                      <div className={`px-4 py-3 rounded-2xl ${
+                        msg.role === 'user'
+                          ? 'bg-primary-600 text-white'
+                          : 'bg-white border border-gray-200 text-gray-800'
+                      }`}>
+                        {msg.role === 'assistant' ? (
+                          <div className="chat-markdown">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm]}
+                              components={markdownComponents}
                             >
-                              <Download size={16} />
-                              下载
-                            </button>
+                              {msg.content}
+                            </ReactMarkdown>
+                            {msg.isStreaming && (
+                              <span className="inline-block w-2 h-4 bg-gray-400 ml-1 animate-pulse align-middle" />
+                            )}
                           </div>
-                        ))}
+                        ) : (
+                          <>
+                            {msg.content}
+                            {msg.isStreaming && <span className="inline-block w-2 h-4 bg-white/50 ml-1 animate-pulse" />}
+                          </>
+                        )}
                       </div>
-                    )
-                  })()}
+                    )}
 
-                  {/* 如果没有内容且在加载中，显示思考中 */}
-                  {!msg.content && msg.isStreaming && (
-                    <div className="px-4 py-3 rounded-2xl bg-white border border-gray-200 text-gray-500">
-                      <div className="flex items-center gap-2">
-                        <Brain size={16} className="text-primary-500 animate-pulse" />
-                        <span className="text-sm">思考中...</span>
+                    {/* 导出文件下载卡片 */}
+                    {msg.role === 'assistant' && msg.steps && (() => {
+                      const exportSteps = msg.steps.filter(
+                        s => s.type === 'tool_call' && s.result?.file_content_base64
+                      )
+                      if (exportSteps.length === 0) return null
+
+                      const handleDownload = (result) => {
+                        if (!result?.file_content_base64) return
+                        try {
+                          const byteCharacters = atob(result.file_content_base64)
+                          const byteNumbers = new Array(byteCharacters.length)
+                          for (let i = 0; i < byteCharacters.length; i++) {
+                            byteNumbers[i] = byteCharacters.charCodeAt(i)
+                          }
+                          const byteArray = new Uint8Array(byteNumbers)
+                          const blob = new Blob([byteArray], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+                          const url = URL.createObjectURL(blob)
+                          const a = document.createElement('a')
+                          a.href = url
+                          a.download = result.filename || 'export.xlsx'
+                          document.body.appendChild(a)
+                          a.click()
+                          document.body.removeChild(a)
+                          URL.revokeObjectURL(url)
+                        } catch (err) {
+                          console.error('下载文件失败:', err)
+                        }
+                      }
+
+                      return (
+                        <div className="mt-3 space-y-2">
+                          {exportSteps.map((step, i) => (
+                            <div
+                              key={i}
+                              className="flex items-center justify-between px-4 py-3 bg-green-50 border border-green-200 rounded-xl"
+                            >
+                              <div className="flex items-center gap-3">
+                                <div className="w-10 h-10 bg-green-500 rounded-lg flex items-center justify-center flex-shrink-0">
+                                  <FileText size={18} className="text-white" />
+                                </div>
+                                <div>
+                                  <div className="text-sm font-medium text-gray-800">
+                                    {step.result.filename || '导出文件'}
+                                  </div>
+                                  <div className="text-xs text-gray-500 mt-0.5">
+                                    Excel 文件
+                                    {step.result.file_size && ` · ${(step.result.file_size / 1024).toFixed(1)} KB`}
+                                    {step.result.total && ` · ${step.result.total} 条数据`}
+                                  </div>
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => handleDownload(step.result)}
+                                className="flex items-center gap-1.5 px-4 py-2 bg-green-600 hover:bg-green-700 text-white text-sm font-medium rounded-lg transition-colors shadow-sm"
+                              >
+                                <Download size={16} />
+                                下载
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )
+                    })()}
+
+                    {/* 反馈按钮 - 仅对已完成的assistant消息显示 */}
+                    {msg.role === 'assistant' && !msg.isStreaming && msg.content && (
+                      <div className="flex items-center gap-1 mt-2 pl-1">
+                        <button
+                          onClick={() => handleQuickFeedback(msg, 'thumbs_up')}
+                          className={`p-1.5 rounded-lg transition-colors ${
+                            feedbackState[msg.id] === 'thumbs_up'
+                              ? 'bg-green-100 text-green-600'
+                              : 'text-gray-400 hover:text-green-600 hover:bg-green-50'
+                          }`}
+                          title="有帮助"
+                        >
+                          <ThumbsUp size={14} />
+                        </button>
+                        <button
+                          onClick={() => handleQuickFeedback(msg, 'thumbs_down')}
+                          className={`p-1.5 rounded-lg transition-colors ${
+                            feedbackState[msg.id] === 'thumbs_down'
+                              ? 'bg-red-100 text-red-600'
+                              : 'text-gray-400 hover:text-red-600 hover:bg-red-50'
+                          }`}
+                          title="没帮助"
+                        >
+                          <ThumbsDown size={14} />
+                        </button>
                       </div>
+                    )}
+
+                    {/* 反馈面板 - 点踩时弹出 */}
+                    {feedbackPanelMsgId === msg.id && (
+                      <div className="mt-3 p-4 bg-red-50 border border-red-200 rounded-xl">
+                        <div className="flex items-center justify-between mb-3">
+                          <span className="text-sm font-medium text-gray-800">反馈问题</span>
+                          <button
+                            onClick={() => setFeedbackPanelMsgId(null)}
+                            className="p-1 text-gray-400 hover:text-gray-600"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                        <div className="mb-3">
+                          <p className="text-xs text-gray-600 mb-2">问题类型（可选）</p>
+                          <div className="flex flex-wrap gap-2">
+                            {feedbackCategories.map(cat => (
+                              <button
+                                key={cat.value}
+                                onClick={() => setFeedbackCategory(
+                                  feedbackCategory === cat.value ? '' : cat.value
+                                )}
+                                className={`px-3 py-1 text-xs rounded-full border transition-colors ${
+                                  feedbackCategory === cat.value
+                                    ? 'bg-red-100 text-red-700 border-red-300'
+                                    : 'bg-white text-gray-600 border-gray-200 hover:border-red-300'
+                                }`}
+                              >
+                                {cat.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="mb-3">
+                          <p className="text-xs text-gray-600 mb-2">补充说明（可选）</p>
+                          <textarea
+                            value={feedbackComment}
+                            onChange={(e) => setFeedbackComment(e.target.value)}
+                            placeholder="请描述具体问题..."
+                            rows={2}
+                            className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg resize-none focus:ring-1 focus:ring-red-400 focus:border-red-400 outline-none"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            onClick={() => setFeedbackPanelMsgId(null)}
+                            className="px-3 py-1.5 text-sm text-gray-600 hover:text-gray-800"
+                          >
+                            取消
+                          </button>
+                          <button
+                            onClick={submitNegativeFeedback}
+                            disabled={feedbackSubmitting}
+                            className="px-4 py-1.5 text-sm bg-red-600 hover:bg-red-700 text-white rounded-lg disabled:opacity-50 transition-colors"
+                          >
+                            {feedbackSubmitting ? '提交中...' : '提交反馈'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 如果没有内容且在加载中，显示思考中 */}
+                    {!msg.content && msg.isStreaming && (
+                      <div className="px-4 py-3 rounded-2xl bg-white border border-gray-200 text-gray-500">
+                        <div className="flex items-center gap-2">
+                          <Brain size={16} className="text-primary-500 animate-pulse" />
+                          <span className="text-sm">思考中...</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {msg.role === 'user' && (
+                    <div className="w-9 h-9 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0">
+                      <User size={18} className="text-gray-600" />
                     </div>
                   )}
                 </div>
-                {msg.role === 'user' && (
-                  <div className="w-9 h-9 rounded-full bg-gray-200 flex items-center justify-center flex-shrink-0">
-                    <User size={18} className="text-gray-600" />
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-        <div ref={messagesEndRef} />
-      </div>
+              ))}
+            </div>
+          )}
+          <div ref={messagesEndRef} />
+        </div>
 
-      {/* 输入区 */}
-      <div className="border-t border-gray-200 bg-white p-4">
-        <form onSubmit={handleSubmit} className="max-w-3xl mx-auto">
-          <div className="flex gap-3">
-            <input
-              ref={inputRef}
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="输入你的问题，例如：查看本月各部门工时分布"
-              className="flex-1 px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-primary-500 focus:border-transparent outline-none transition"
-              disabled={loading}
-            />
-            <button
-              type="submit"
-              disabled={loading || !input.trim()}
-              className="px-6 py-3 bg-primary-600 text-white rounded-xl font-medium hover:bg-primary-700 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-            >
-              {loading ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
-              发送
-            </button>
-          </div>
-        </form>
-      </div>
+        {/* 输入区 */}
+        <div className="border-t border-gray-200 bg-white p-4">
+          <form onSubmit={handleSubmit} className="max-w-3xl mx-auto">
+            <div className="flex gap-3">
+              <input
+                ref={inputRef}
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder="输入你的问题，例如：查看本月各部门工时分布"
+                className="flex-1 px-4 py-3 border border-gray-300 rounded-xl focus:ring-2 focus:ring-primary-500 focus:border-transparent outline-none transition"
+                disabled={loading}
+              />
+              <button
+                type="submit"
+                disabled={loading || !input.trim()}
+                className="px-6 py-3 bg-primary-600 text-white rounded-xl font-medium hover:bg-primary-700 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                {loading ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
+                发送
+              </button>
+            </div>
+          </form>
+        </div>
     </div>
   )
 }

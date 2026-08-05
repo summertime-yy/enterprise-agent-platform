@@ -13,6 +13,7 @@ from .api.employees import router as employees_router
 from .api.tasks import router as tasks_router
 from .api.export import router as export_router
 from .api.performance import router as performance_router
+from .api.feedback import router as feedback_router
 
 Base.metadata.create_all(bind=engine)
 
@@ -42,6 +43,7 @@ app.include_router(employees_router)
 app.include_router(tasks_router)
 app.include_router(export_router)
 app.include_router(performance_router)
+app.include_router(feedback_router)
 
 
 @app.get("/health")

@@ -1,11 +1,13 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
-import { MessageSquare } from 'lucide-react'
+import { MessageSquare, Eye, EyeOff } from 'lucide-react'
 
 export default function Login() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [rememberMe, setRememberMe] = useState(true)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const { login } = useAuth()
@@ -14,6 +16,13 @@ export default function Login() {
 
   const from = location.state?.from?.pathname || '/chat'
 
+  useEffect(() => {
+    const u = localStorage.getItem('remembered_username')
+    if (u) {
+      setUsername(u)
+    }
+  }, [])
+
   const handleSubmit = async (e) => {
     e.preventDefault()
     setError('')
@@ -21,9 +30,32 @@ export default function Login() {
 
     try {
       await login(username, password)
+      if (rememberMe) {
+        localStorage.setItem('remembered_username', username)
+      } else {
+        localStorage.removeItem('remembered_username')
+      }
       navigate(from, { replace: true })
     } catch (err) {
-      setError(err.message || '登录失败')
+      const status = err?.status
+      const msg = (err?.message || '').toString()
+      const is401 =
+        status === 401 ||
+        msg.includes('401') ||
+        msg.includes('Unauthorized') ||
+        /401/.test(msg)
+      const isServerErr =
+        (typeof status === 'number' && status >= 500 && status < 600) ||
+        msg.includes('Network') ||
+        msg.includes('Failed to fetch') ||
+        msg.includes('服务器')
+      if (is401) {
+        setError('用户名或密码错误')
+      } else if (isServerErr) {
+        setError('服务器连接失败，请稍后重试')
+      } else {
+        setError(err?.message || '登录失败')
+      }
     } finally {
       setLoading(false)
     }
@@ -61,14 +93,36 @@ export default function Login() {
             <label className="block text-sm font-medium text-gray-700 mb-2">
               密码
             </label>
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent outline-none transition"
-              placeholder="请输入密码"
-              required
-            />
+            <div className="flex items-stretch border border-gray-300 rounded-lg overflow-hidden focus-within:ring-2 focus-within:ring-primary-500 focus-within:border-transparent">
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="flex-1 px-4 py-3 outline-none bg-transparent"
+                placeholder="请输入密码"
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((s) => !s)}
+                className="px-3 text-gray-500 hover:text-gray-700 flex items-center"
+                tabIndex={-1}
+              >
+                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center">
+            <label className="flex items-center gap-2 cursor-pointer text-sm text-gray-600">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 accent-primary-600"
+              />
+              记住我
+            </label>
           </div>
 
           {error && (
@@ -91,8 +145,8 @@ export default function Login() {
           <p className="text-xs text-gray-500 mb-2">测试账号：</p>
           <div className="text-xs text-gray-600 space-y-1">
             <div>管理员：admin / admin123</div>
-            <div>部门负责人：leader1 / leader123</div>
-            <div>普通员工：employee1 / employee123</div>
+            <div>部门主管：zhangsan / zs123456</div>
+            <div>普通员工：lisi / ls123456</div>
           </div>
         </div>
       </div>

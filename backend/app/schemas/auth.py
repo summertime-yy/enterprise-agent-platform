@@ -40,3 +40,14 @@ class UserUpdate(BaseModel):
     role: Optional[str] = None
     dept_lv2: Optional[str] = None
     is_active: Optional[bool] = None
+
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=6)
+
+
+class UserListResponse(BaseModel):
+    items: list[UserResponse]
+    total: int
+    page: int
+    page_size: int

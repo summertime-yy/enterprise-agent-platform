@@ -133,12 +133,12 @@ def export_to_excel(
         ws[f"C{i}"] = dept_name
         ws[f"D{i}"] = 100
         ws[f"E{i}"] = r["difficulty_coef"]
-        ws[f"F{i}"] = r["quality_efficiency_coef"]
+        ws[f"F{i}"] = f"=100*D{i}*E{i}*0.8"
         ws[f"G{i}"] = f"=100*E{i}*F{i}*0.8"
-        ws[f"H{i}"] = r["extra_task_score"]
+        ws[f"H{i}"] = f"=(F{i}+G{i})*0.7"
         ws[f"I{i}"] = f"=(G{i}+H{i})*0.7"
-        ws[f"J{i}"] = r["quarterly_avg_work_hours"]
-        ws[f"K{i}"] = f"=MAX(0,(J{i}-8)*3+15)"
+        ws[f"J{i}"] = f"=MAX(0,(I{i}-8)*3+15)"
+        ws[f"K{i}"] = f"=H{i}+J{i}"
         ws[f"L{i}"] = f"=I{i}+K{i}"
         ws[f"M{i}"] = r["grade"]
         ws[f"N{i}"] = r["evaluation"]
