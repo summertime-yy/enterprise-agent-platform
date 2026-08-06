@@ -1,14 +1,16 @@
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 import asyncio
 import json
 import uuid
 import time
-from typing import Dict, Tuple, Any, List
+from typing import Dict, Tuple, Any, List, Optional
 
 from ..database import get_db
-from ..dependencies import get_current_user
+from ..dependencies import get_current_user, _get_user_from_token
 from ..models.user import User
 from ..schemas.chat import ChatRequest
 from ..schemas.conversation import ConversationListItem, MessageResponse, UpdateTitleRequest
@@ -202,59 +204,189 @@ def _persist_dialogue_flow(
     return conversation_db_id, handle_event
 
 
+def _sse_payload(obj: Dict[str, Any]) -> str:
+    """把一个 dict 拼成 SSE 的 data 帧：data: {...}\\n\\n"""
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def _classify_error_type(exc: BaseException) -> str:
+    """把异常分类成 error_type: auth / param / internal"""
+    if isinstance(exc, HTTPException):
+        status = getattr(exc, "status_code", 500)
+        if status in (401, 403):
+            return "auth"
+        if 400 <= status < 500:
+            return "param"
+        return "internal"
+    if isinstance(exc, (ValidationError, RequestValidationError, TypeError, ValueError)):
+        return "param"
+    return "internal"
+
+
+def _error_to_message(exc: BaseException) -> str:
+    if isinstance(exc, HTTPException):
+        detail = getattr(exc, "detail", None)
+        if isinstance(detail, str):
+            return detail
+        try:
+            return json.dumps(detail, ensure_ascii=False)
+        except Exception:
+            return str(detail) if detail is not None else str(exc)
+    return str(exc)
+
+
+def _sse_error_frame(exc: BaseException) -> str:
+    return _sse_payload({
+        "type": "error",
+        "error": _error_to_message(exc),
+        "message": _error_to_message(exc),
+        "error_type": _classify_error_type(exc),
+    })
+
+
+def _generic_sse_error(message: str, error_type: str = "internal") -> str:
+    return _sse_payload({
+        "type": "error",
+        "error": message,
+        "message": message,
+        "error_type": error_type,
+    })
+
+
+def _extract_raw_token(request: Request) -> Optional[str]:
+    """从 Authorization header（Bearer）优先；其次兼容 query.token（GET /stream）。
+    不做 JWT 校验，只负责把原始 token 提取出来。"""
+    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    if auth:
+        auth = auth.strip()
+        if auth.lower().startswith("bearer "):
+            token = auth[len("bearer "):].strip()
+            if token:
+                return token
+    q = request.query_params.get("token")
+    if q:
+        return q
+    return None
+
+
 @router.post("/stream")
 async def chat_stream_post(
-    request: ChatRequest,
-    current_user: User = Depends(get_current_user),
+    request: Request,
     db: Session = Depends(get_db),
 ):
-    """对话API - POST版本"""
-    executor, conv_id, is_new = _get_or_create_executor(current_user, db, request.conversation_id)
+    """对话API - POST版本（推荐）：token 走 Authorization Header，消息走 JSON body。"""
+
+    # ⚠️ 必须在任何 yield 之前把 body 读出来并缓存到 request，否则 StreamingResponse 开始写 chunk
+    #    后再 await request.json() 会卡死（ASGI receive/http.request 和 send 顺序问题）。
+    try:
+        await request.body()
+    except Exception:  # noqa: BLE001
+        # body 阶段失败，后续生成器里会走 param error 兜底，不用提前 return
+        pass
 
     async def event_generator():
-        yield f"data: {json.dumps({'type': 'conversation_id', 'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
-
-        _, handle_event = _persist_dialogue_flow(
-            db, conv_id, current_user.id, request.message, is_new
-        )
-
         try:
-            async for event in executor.run(request.message):
-                handle_event(event)
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                await asyncio.sleep(0)
-        except Exception as e:
-            err_ev = {"type": "error", "error": str(e), "message": str(e)}
-            yield f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+            # 先让 StreamingResponse 立即开始写 chunk，防止前端/TCP 层一直卡首字节
+            yield _sse_payload({"type": "stream_start"})
+
+            # 1) 手动取 body，失败算 param 错误
+            try:
+                raw_body = await request.json()
+                chat_req = ChatRequest(**raw_body)
+            except (ValidationError, RequestValidationError, ValueError, TypeError, json.JSONDecodeError) as e:
+                yield _generic_sse_error(f"请求体格式错误: {e}", "param")
+                return
+
+            # 2) 手动从 request 提取 token → 直接校验，避免 Depends 对象被当成字符串
+            raw_tok = _extract_raw_token(request)
+            if not raw_tok:
+                yield _generic_sse_error("Not authenticated", "auth")
+                return
+            try:
+                current_user: User = await _get_user_from_token(raw_tok, db)
+            except BaseException as auth_e:  # noqa: BLE001
+                yield _sse_error_frame(auth_e)
+                return
+
+            # 3) message 非空校验
+            user_message = (chat_req.message or "").strip()
+            if not user_message:
+                yield _generic_sse_error("消息内容不能为空", "param")
+                return
+
+            executor, conv_id, is_new = _get_or_create_executor(
+                current_user, db, chat_req.conversation_id
+            )
+
+            yield _sse_payload({"type": "conversation_id", "conversation_id": conv_id})
+
+            _, handle_event = _persist_dialogue_flow(
+                db, conv_id, current_user.id, user_message, is_new
+            )
+
+            try:
+                async for event in executor.run(user_message):
+                    handle_event(event)
+                    yield _sse_payload(event)
+                    await asyncio.sleep(0)
+            except BaseException as e:  # noqa: BLE001
+                yield _sse_error_frame(e)
+
+        except BaseException as outer_e:  # noqa: BLE001
+            # 外层兜底，防止生成器在开头阶段抛错导致前端一直等
+            yield _sse_error_frame(outer_e)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @router.get("/stream")
 async def chat_stream_get(
-    message: str = Query(..., description="用户消息"),
+    request: Request,
+    message: str = Query(None, description="用户消息"),
     conversation_id: str = Query(None, description="会话ID，用于多轮对话"),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """对话API - GET版本（用于EventSource）"""
-    executor, conv_id, is_new = _get_or_create_executor(current_user, db, conversation_id)
+    """对话API - GET版本（兼容旧 EventSource 调用）。token 可放在 query，推荐走 Header。"""
 
     async def event_generator():
-        yield f"data: {json.dumps({'type': 'conversation_id', 'conversation_id': conv_id}, ensure_ascii=False)}\n\n"
-
-        _, handle_event = _persist_dialogue_flow(
-            db, conv_id, current_user.id, message, is_new
-        )
-
         try:
-            async for event in executor.run(message):
-                handle_event(event)
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                await asyncio.sleep(0)
-        except Exception as e:
-            err_ev = {"type": "error", "error": str(e), "message": str(e)}
-            yield f"data: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+            # 1) 手动从 request 提取 token → 直接校验，避免 Depends 对象被当成字符串
+            raw_tok = _extract_raw_token(request)
+            if not raw_tok:
+                yield _generic_sse_error("Not authenticated", "auth")
+                return
+            try:
+                current_user: User = await _get_user_from_token(raw_tok, db)
+            except BaseException as auth_e:  # noqa: BLE001
+                yield _sse_error_frame(auth_e)
+                return
+
+            # 2) message 非空校验（message=Query(None) + 这里判断，让缺失也是 param error 事件而非 422）
+            user_message = (message or "").strip()
+            if not user_message:
+                yield _generic_sse_error("message 参数不能为空", "param")
+                return
+
+            executor, conv_id, is_new = _get_or_create_executor(
+                current_user, db, conversation_id
+            )
+
+            yield _sse_payload({"type": "conversation_id", "conversation_id": conv_id})
+
+            _, handle_event = _persist_dialogue_flow(
+                db, conv_id, current_user.id, user_message, is_new
+            )
+
+            try:
+                async for event in executor.run(user_message):
+                    handle_event(event)
+                    yield _sse_payload(event)
+                    await asyncio.sleep(0)
+            except BaseException as e:  # noqa: BLE001
+                yield _sse_error_frame(e)
+
+        except BaseException as outer_e:  # noqa: BLE001
+            yield _sse_error_frame(outer_e)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

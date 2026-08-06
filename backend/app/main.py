@@ -48,10 +48,17 @@ app.include_router(feedback_router)
 
 @app.get("/health")
 def health_check():
+    key_tail = (settings.llm_api_key or "")
+    if len(key_tail) > 4:
+        key_tail = key_tail[-4:]
     return {
         "status": "ok",
         "app": settings.app_name,
         "executor_code_version": get_executor_code_version(),
+        "llm_provider": settings.llm_provider or "",
+        "llm_model": settings.llm_model or "",
+        "llm_base_url": settings.llm_base_url or "",
+        "llm_api_key_last4": key_tail or "",
     }
 
 

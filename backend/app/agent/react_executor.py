@@ -3,7 +3,7 @@ import asyncio
 import re
 import uuid as _uuid_mod
 from datetime import datetime, timedelta
-from typing import AsyncGenerator, Dict, Any, Optional, Tuple
+from typing import AsyncGenerator, Dict, Any, Optional, Tuple, List
 from .llm_provider import LLMProvider
 from .tool_registry import ToolRegistry
 from .context_manager import ContextManager
@@ -18,6 +18,12 @@ _PERF_KEYWORDS = [
     "强制分布", "K值", "KPI排名", "季度考核", "年度考核",
     "绩效报表", "绩效汇总", "绩效明细", "绩效考核表",
     "任务分", "工时分", "A档", "B档", "C档", "D档", "A档卓越", "D档需改进",
+]
+
+_WORKLOGS_KEYWORDS = [
+    "工时", "工时分析", "工时统计", "工时汇总", "工时明细",
+    "工时投入", "工时分布", "打卡", "考勤", "工作时间",
+    "投入工时", "有效工时", "工时记录", "工时报", "工时表",
 ]
 
 _EXPORT_KEYWORDS = [
@@ -135,6 +141,217 @@ def _match_sql_query(user_input: str, is_admin: bool) -> Dict[str, Any]:
     return empty
 
 
+def _match_worklogs_query(user_input: str) -> Dict[str, Any]:
+    """工时查询关键词匹配 → 优先强制 query_worklogs 工具调用。
+
+    返回: dict 字段:
+      - mode: 'force'(period_start+end全,直接execute) / 'prompt_missing'(有工时关键词但缺日期范围,直接输出追问) / 'none'(不匹配)
+      - params: 若 mode=force 则为参数
+      - hints: 若 mode=prompt_missing 则为缺失项列表
+    """
+    empty: Dict[str, Any] = {"mode": "none"}
+    if not user_input:
+        return empty
+    text = user_input
+    has_kw = any(k in text for k in _WORKLOGS_KEYWORDS)
+    if not has_kw:
+        return empty
+
+    now = datetime.now()
+    period_start = None
+    period_end = None
+
+    # 1. 显式 YYYY-MM-DD ~ YYYY-MM-DD
+    range_match = re.search(
+        r"(20[2-5]\d-[01]\d-[0-3]\d)\s*[~到至—-]\s*(20[2-5]\d-[01]\d-[0-3]\d)", text
+    )
+    if range_match:
+        period_start = range_match.group(1)
+        period_end = range_match.group(2)
+
+    # 2. 单天 2025-01-15 / 2025年1月15日
+    if period_start is None:
+        single_iso = re.search(r"(?<!\d)(20[2-5]\d-[01]\d-[0-3]\d)(?!\d)", text)
+        if single_iso:
+            period_start = single_iso.group(1)
+            period_end = single_iso.group(1)
+
+    if period_start is None:
+        cn_day = re.search(r"(20[2-5]\d)\s*年\s*([1-9]|1[0-2])\s*月\s*([1-9]|[12]\d|3[01])\s*日", text)
+        if cn_day:
+            y = cn_day.group(1)
+            m = int(cn_day.group(2))
+            d = int(cn_day.group(3))
+            ds = f"{y}-{m:02d}-{d:02d}"
+            period_start = ds
+            period_end = ds
+
+    # 3. 本月 / 上月 / 本周 / 上周 / 今天 / 昨天 / 上季度 / 某季度
+    if period_start is None:
+        # 季度：2025年Q1 / 2025Q1 / 2025年第1季度
+        y_q_match = re.search(
+            r"(20[2-5]\d)\s*年\s*(?:第?([1-4])季度|Q([1-4]))|(20[2-5]\d)\s*Q([1-4])",
+            text,
+            re.IGNORECASE,
+        )
+        if y_q_match:
+            y_str = y_q_match.group(1) or y_q_match.group(4)
+            q_str = y_q_match.group(2) or y_q_match.group(3) or y_q_match.group(5)
+            if y_str and q_str:
+                y = int(y_str)
+                q = int(q_str)
+                q_months = {1: (1, 3), 2: (4, 6), 3: (7, 9), 4: (10, 12)}
+                sm, em = q_months[q]
+                s = datetime(y, sm, 1)
+                if em == 12:
+                    e = datetime(y + 1, 1, 1) - timedelta(days=1)
+                else:
+                    e = datetime(y, em + 1, 1) - timedelta(days=1)
+                period_start = s.strftime("%Y-%m-%d")
+                period_end = e.strftime("%Y-%m-%d")
+
+    if period_start is None:
+        # 本月
+        if any(k in text for k in ["本月", "这个月", "当月"]):
+            s = now.replace(day=1)
+            if s.month == 12:
+                nm = s.replace(year=s.year + 1, month=1)
+            else:
+                nm = s.replace(month=s.month + 1)
+            e = nm - timedelta(days=1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 上月
+        elif any(k in text for k in ["上月", "上个月"]):
+            if now.month == 1:
+                s = datetime(now.year - 1, 12, 1)
+                e = datetime(now.year, 1, 1) - timedelta(days=1)
+            else:
+                s = datetime(now.year, now.month - 1, 1)
+                e = datetime(now.year, now.month, 1) - timedelta(days=1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 本周
+        elif any(k in text for k in ["本周", "这个星期", "这周"]):
+            wd = now.weekday()
+            s = now - timedelta(days=wd)
+            e = s + timedelta(days=6)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 上周
+        elif any(k in text for k in ["上周", "上个星期"]):
+            wd = now.weekday()
+            this_mon = now - timedelta(days=wd)
+            s = this_mon - timedelta(days=7)
+            e = s + timedelta(days=6)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 今天
+        elif any(k in text for k in ["今天", "今日"]):
+            period_start = now.strftime("%Y-%m-%d")
+            period_end = now.strftime("%Y-%m-%d")
+        # 昨天
+        elif any(k in text for k in ["昨天", "昨日"]):
+            yd = now - timedelta(days=1)
+            period_start = yd.strftime("%Y-%m-%d")
+            period_end = yd.strftime("%Y-%m-%d")
+        # 今年
+        elif any(k in text for k in ["今年", "本年度"]):
+            s = datetime(now.year, 1, 1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = now.strftime("%Y-%m-%d")
+        # 去年
+        elif any(k in text for k in ["去年", "上一年"]):
+            s = datetime(now.year - 1, 1, 1)
+            e = datetime(now.year, 1, 1) - timedelta(days=1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 最近N天
+        if period_start is None:
+            n_day_match = re.search(r"(近|最近|过去)\s*(\d{1,3})\s*天", text)
+            if n_day_match:
+                n = int(n_day_match.group(2))
+                s = now - timedelta(days=n - 1)
+                period_start = s.strftime("%Y-%m-%d")
+                period_end = now.strftime("%Y-%m-%d")
+        # 最近N周
+        if period_start is None:
+            n_wk_match = re.search(r"(近|最近|过去)\s*(\d{1,2})\s*周", text)
+            if n_wk_match:
+                n = int(n_wk_match.group(2))
+                s = now - timedelta(days=7 * n - 1)
+                period_start = s.strftime("%Y-%m-%d")
+                period_end = now.strftime("%Y-%m-%d")
+        # 上季度（相对当前）
+        if period_start is None and any(k in text for k in ["上季度", "上个季度"]):
+            q = (now.month - 1) // 3 + 1
+            last_q = q - 1 if q > 1 else 4
+            y = now.year if q > 1 else now.year - 1
+            q_months = {1: (1, 3), 2: (4, 6), 3: (7, 9), 4: (10, 12)}
+            sm, em = q_months[last_q]
+            s = datetime(y, sm, 1)
+            if em == 12:
+                e = datetime(y + 1, 1, 1) - timedelta(days=1)
+            else:
+                e = datetime(y, em + 1, 1) - timedelta(days=1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+        # 本季度（相对当前）
+        if period_start is None and any(k in text for k in ["本季度", "这个季度", "当前季度", "这季度"]):
+            q = (now.month - 1) // 3 + 1
+            y = now.year
+            q_months = {1: (1, 3), 2: (4, 6), 3: (7, 9), 4: (10, 12)}
+            sm, em = q_months[q]
+            s = datetime(y, sm, 1)
+            if em == 12:
+                e = datetime(y + 1, 1, 1) - timedelta(days=1)
+            else:
+                e = datetime(y, em + 1, 1) - timedelta(days=1)
+            period_start = s.strftime("%Y-%m-%d")
+            period_end = e.strftime("%Y-%m-%d")
+
+    # 如果没有日期范围，返回 prompt_missing
+    if period_start is None or period_end is None:
+        hints = [
+            "日期范围（例如：本月 / 上月 / 2025年Q1 / 2025-01-01 ~ 2025-03-31 / 近30天）"
+        ]
+        return {"mode": "prompt_missing", "hints": hints}
+
+    # 可选参数：部门 / 人员姓名 / 项目名称 / 视图类型
+    params: Dict[str, Any] = {"period_start": period_start, "period_end": period_end}
+
+    dept_match = re.search(
+        r"(后端开发部|前端开发部|算法研究部|质量保障部|系统架构部|研发事业群)", text
+    )
+    if dept_match:
+        params["dept"] = dept_match.group(1)
+
+    name_match = re.search(
+        r"(张三|李四|王五|赵六|钱七|孙八|周九|吴十|郑一|王二|陈三|楚四|刘五|杨六|黄七|朱八|秦九|尤十|许明|何强|吕芳|施华|张涛|李杰|王芳|刘伟|陈静|杨帆|赵磊|黄敏|周杰|吴昊|徐明|孙丽|马超|朱琳|胡军|林峰|郭涛|何娜|高翔|罗宇|梁斌|宋佳|唐宁|许阳|冯磊|邓辉|曹阳|彭程|曾悦|田野|蔡琳|董浩|蒋磊|沈悦|钟瑞|韩雪|苏醒)", text
+    )
+    if name_match:
+        params["person_name"] = name_match.group(1)
+
+    proj_match = re.search(r"项目\s*[:：\s]*([^\s，。,、]+?)(?:项目|$|[，。,、\s])", text)
+    if proj_match and proj_match.group(1):
+        params["project_name"] = proj_match.group(1)
+
+    # 视图类型
+    if any(k in text for k in ["明细", "详情", "逐条", "每条"]):
+        params["view_type"] = "detail"
+    elif any(k in text for k in ["项目拆分", "按项目", "项目分布", "项目维度"]):
+        params["view_type"] = "project_breakdown"
+    else:
+        params["view_type"] = "summary"
+
+    return {
+        "mode": "force",
+        "params": params,
+        "period_start": period_start,
+        "period_end": period_end,
+    }
+
+
 class SafeReActExecutor:
     """
     安全的ReAct循环执行器
@@ -239,8 +456,35 @@ class SafeReActExecutor:
         }
         return name_map.get(tool_name, tool_name)
 
-    def _build_routing_hint_message(self, perf_match, export_match, sql_match, user_input: str) -> str:
+    def _build_routing_hint_message(self, perf_match, worklogs_match, export_match, sql_match, user_input: str) -> str:
         hints: List[str] = []
+
+        if worklogs_match.get("mode") in ("force", "prompt_missing"):
+            mode = worklogs_match["mode"]
+            lines = []
+            lines.append(f"### 工时查询（WORKLOGS）路由启发式（mode = {mode}）")
+            lines.append("")
+            if mode == "force":
+                lines.append("检测到日期范围参数，建议**优先调用 query_worklogs 工具**。")
+                lines.append("")
+                lines.append("已解析参数：")
+                ps = worklogs_match.get("period_start")
+                pe = worklogs_match.get("period_end")
+                params = worklogs_match.get("params", {})
+                lines.append(f"- period_start = {ps}")
+                lines.append(f"- period_end = {pe}")
+                lines.append(f"- params = {json.dumps(params, ensure_ascii=False)}")
+                lines.append("")
+                lines.append("请使用以上参数（或你自己从用户输入重新解析的等价参数）调用 query_worklogs。")
+                lines.append("如果 query_worklogs 返回错误，再考虑调用其他工具。")
+            elif mode == "prompt_missing":
+                lines.append("检测到工时关键词，但缺少**必填日期范围参数**，建议先向用户追问以下缺失项：")
+                lines.append("")
+                for h in worklogs_match.get("hints", []):
+                    lines.append(f"- **{h}**")
+                lines.append("")
+                lines.append("追问示例格式：`本月 后端开发部 工时汇总` 或 `2025年Q1 工时明细`")
+            hints.append("\n".join(lines))
 
         if perf_match.get("mode") in ("force", "prompt_missing"):
             mode = perf_match["mode"]
@@ -382,11 +626,12 @@ class SafeReActExecutor:
 
         is_admin = self.permission_scope.role == "admin"
         perf_match = _match_performance_query(user_input)
+        worklogs_match = _match_worklogs_query(user_input)
         export_match = _match_export_query(user_input)
         sql_match = _match_sql_query(user_input, is_admin)
 
-        if any(m.get("mode") != "none" for m in [perf_match, export_match, sql_match]):
-            hint_text = self._build_routing_hint_message(perf_match, export_match, sql_match, user_input)
+        if any(m.get("mode") != "none" for m in [perf_match, worklogs_match, export_match, sql_match]):
+            hint_text = self._build_routing_hint_message(perf_match, worklogs_match, export_match, sql_match, user_input)
             self.context.add_system_addition(hint_text)
             truncated = hint_text if len(hint_text) <= 200 else hint_text[:200] + "..."
             yield {"type": "thought", "content": f"[Pre-flight Hint] 路由启发式已注入 context: {truncated}"}

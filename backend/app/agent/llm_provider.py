@@ -93,6 +93,10 @@ class QwenProvider(LLMProvider):
         choice = data["choices"][0]
         message = choice["message"]
         content = message.get("content", "") or ""
+        # DeepSeek V4 Flash / R1 系列：正文可能在 reasoning_content，content 为空
+        reasoning = message.get("reasoning_content", "") or ""
+        if reasoning:
+            content = f"{reasoning}\n\n{content}" if content.strip() else reasoning
 
         tool_calls = []
         if "tool_calls" in message and message["tool_calls"]:
@@ -129,7 +133,7 @@ class QwenProvider(LLMProvider):
         if tools:
             payload["tools"] = tools
 
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -142,8 +146,13 @@ class QwenProvider(LLMProvider):
                             data = json.loads(data_str)
                             if data.get("choices") and len(data["choices"]) > 0:
                                 delta = data["choices"][0].get("delta", {})
+                                # DeepSeek V4 Flash / R1：先出 reasoning_content，后出 content
+                                if "reasoning_content" in delta and delta["reasoning_content"]:
+                                    yield {"type": "content", "content": delta["reasoning_content"]}
                                 if "content" in delta and delta["content"]:
-                                    yield {"type": "content", "content": delta["content"]}
+                                    # 有 reasoning_content 再出 content 时加个分隔
+                                    if "reasoning_content" in delta or True:
+                                        yield {"type": "content", "content": delta["content"]}
                         except json.JSONDecodeError:
                             continue
 
@@ -174,7 +183,7 @@ class DeepSeekProvider(LLMProvider):
         if tools:
             payload["tools"] = tools
 
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(url, headers=headers, json=payload)
             response.raise_for_status()
             data = response.json()
@@ -182,6 +191,10 @@ class DeepSeekProvider(LLMProvider):
         choice = data["choices"][0]
         message = choice["message"]
         content = message.get("content", "") or ""
+        # DeepSeek V4 Flash / R1 系列：正文可能在 reasoning_content，content 为空
+        reasoning = message.get("reasoning_content", "") or ""
+        if reasoning:
+            content = f"{reasoning}\n\n{content}" if content.strip() else reasoning
 
         tool_calls = []
         if "tool_calls" in message and message["tool_calls"]:
@@ -218,7 +231,7 @@ class DeepSeekProvider(LLMProvider):
         if tools:
             payload["tools"] = tools
 
-        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -231,8 +244,13 @@ class DeepSeekProvider(LLMProvider):
                             data = json.loads(data_str)
                             if data.get("choices") and len(data["choices"]) > 0:
                                 delta = data["choices"][0].get("delta", {})
+                                # DeepSeek V4 Flash / R1：先出 reasoning_content，后出 content
+                                if "reasoning_content" in delta and delta["reasoning_content"]:
+                                    yield {"type": "content", "content": delta["reasoning_content"]}
                                 if "content" in delta and delta["content"]:
-                                    yield {"type": "content", "content": delta["content"]}
+                                    # 有 reasoning_content 再出 content 时加个分隔
+                                    if "reasoning_content" in delta or True:
+                                        yield {"type": "content", "content": delta["content"]}
                         except json.JSONDecodeError:
                             continue
 
@@ -244,7 +262,8 @@ def get_llm_provider() -> LLMProvider:
         return MockProvider()
     elif provider_name == "qwen":
         return QwenProvider()
-    elif provider_name == "deepseek":
+    elif provider_name in ("deepseek", "custom"):
+        # "custom" = 通用 OpenAI 兼容格式（DeepSeek API 也是 OpenAI 兼容）
         return DeepSeekProvider()
     else:
         raise ValueError(f"Unknown LLM provider: {provider_name}")

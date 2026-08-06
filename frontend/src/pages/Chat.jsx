@@ -2,12 +2,15 @@ import { useState, useRef, useEffect } from 'react'
 import { Send, Bot, User, Loader2, Wrench, AlertCircle, Brain, CheckCircle2, XCircle, Plus, ChevronDown, ChevronRight, Sparkles, Download, FileText, ThumbsUp, ThumbsDown, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../utils/api'
+import { useAuth } from '../context/AuthContext'
 
-// 开发环境直接连后端，避免Vite代理SSE问题
-const API_BASE = import.meta.env.DEV ? 'http://localhost:8080' : ''
+const API_BASE = ''
 
 export default function Chat() {
+  const { logout } = useAuth()
+  const navigate = useNavigate()
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
@@ -17,7 +20,8 @@ export default function Chat() {
   const [conversationsLoading, setConversationsLoading] = useState(true)
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
-  const eventSourceRef = useRef(null)
+  // 把 EventSource 替换成 AbortController：统一取消 SSE fetch
+  const abortRef = useRef(null)
   const streamEndedRef = useRef(false)
   const retryCountRef = useRef(0)
   const retryTimerRef = useRef(null)
@@ -52,8 +56,9 @@ export default function Chat() {
     return () => {
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = null
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close()
+      if (abortRef.current) {
+        try { abortRef.current.abort() } catch (e) { /* noop */ }
+        abortRef.current = null
       }
     }
   }, [])
@@ -170,9 +175,9 @@ export default function Chat() {
 
   const handleSelectConversation = async (sessionId) => {
     if (sessionId === conversationId) return
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close()
-      eventSourceRef.current = null
+    if (abortRef.current) {
+      try { abortRef.current.abort() } catch (e) { /* noop */ }
+      abortRef.current = null
     }
     setLoading(false)
     setError('')
@@ -249,9 +254,9 @@ export default function Chat() {
   }
 
   const startNewChat = () => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close()
-      eventSourceRef.current = null
+    if (abortRef.current) {
+      try { abortRef.current.abort() } catch (e) { /* noop */ }
+      abortRef.current = null
     }
     setMessages([])
     setConversationId(null)
@@ -273,9 +278,10 @@ export default function Chat() {
     clearTimeout(retryTimerRef.current)
     retryTimerRef.current = null
 
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close()
-      eventSourceRef.current = null
+    // 取消上一次 SSE（如果还活着）
+    if (abortRef.current) {
+      try { abortRef.current.abort() } catch (_) { /* noop */ }
+      abortRef.current = null
     }
 
     setMessages(prev => [...prev, { role: 'user', content: userMessage }])
@@ -291,87 +297,185 @@ export default function Chat() {
       isThinking: true
     }])
 
-    const buildSseUrl = () => {
-      const token = localStorage.getItem('token')
-      const enc = encodeURIComponent(userMessage)
-      let u = `${API_BASE}/api/chat/stream?message=${enc}`
-      if (conversationId) {
-        u += `&conversation_id=${encodeURIComponent(conversationId)}`
-      }
-      u += `&token=${token}`
-      return u
+    // 标记 loading/stream 结束，并把 assistant 卡片流式态关闭
+    const markStreamEnded = () => {
+      streamEndedRef.current = true
+      retryCountRef.current = 0
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+      abortRef.current = null
+      setLoading(false)
+      setMessages(prev => prev.map(m =>
+        m.id === assistantMsgId ? { ...m, isStreaming: false, isThinking: false } : m
+      ))
+      inputRef.current?.focus()
     }
 
-    const bindEventSource = (eventSource) => {
-      eventSource.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data)
-          handleStreamEvent(assistantMsgId, data)
-          if (data.type === 'done' || data.type === 'error') {
-            streamEndedRef.current = true
-            retryCountRef.current = 0
-            clearTimeout(retryTimerRef.current)
-            retryTimerRef.current = null
-            eventSource.close()
-            eventSourceRef.current = null
-            setLoading(false)
-            setMessages(prev => prev.map(m =>
-              m.id === assistantMsgId ? { ...m, isStreaming: false, isThinking: false } : m
-            ))
-            inputRef.current?.focus()
-          }
-        } catch (parseErr) {
-          console.error('Parse error:', parseErr)
-        } finally {
-          if (streamEndedRef.current) {
-            setLoading(false)
-          }
-        }
-      }
+    const handleAuthFail = () => {
+      try { logout() } catch (_) { /* noop */ }
+      localStorage.removeItem('token')
+      setError('登录状态失效，请重新登录')
+      markStreamEnded()
+      try { navigate('/login', { replace: true }) } catch (_) { /* noop */ }
+    }
 
-      eventSource.onerror = () => {
-        if (streamEndedRef.current) return
-        clearTimeout(retryTimerRef.current)
-        setLoading(false)
-        setMessages(prev => prev.map(m =>
-          m.id === assistantMsgId ? { ...m, isStreaming: false, isThinking: false } : m
-        ))
+    // 运行 SSE：POST /api/chat/stream，body JSON，token 走 Authorization Header（URL 不带明文）
+    const runSseOnce = async () => {
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      const token = localStorage.getItem('token') || ''
+      let response
+      try {
+        response = await fetch(`${API_BASE}/api/chat/stream`, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            message: userMessage,
+            conversation_id: conversationId || null,
+          }),
+        })
+      } catch (networkErr) {
+        // 纯 fetch() 层失败：只有这个算「连接断开，网络不可达」
+        if (controller.signal.aborted) return
         if (retryCountRef.current < 3) {
           const delay = Math.pow(2, retryCountRef.current) * 1000
           retryCountRef.current += 1
           retryTimerRef.current = setTimeout(() => {
-            try {
-              const newEs = new EventSource(buildSseUrl())
-              eventSourceRef.current = newEs
-              bindEventSource(newEs)
-            } catch (retryErr) {
-              console.error('SSE retry create failed:', retryErr)
-            }
+            runSseOnce().catch(err => console.error('SSE retry failed:', err))
           }, delay)
-        } else {
-          retryCountRef.current = 0
-          eventSource.close()
-          eventSourceRef.current = null
-          setError('连接断开，请重试')
+          return
         }
+        retryCountRef.current = 0
+        setMessages(prev => prev.map(m =>
+          m.id === assistantMsgId
+            ? { ...m, content: `连接出错: ${networkErr?.message || '网络连接失败'}`, isStreaming: false, isThinking: false }
+            : m
+        ))
+        setError('连接断开，请重试')
+        markStreamEnded()
+        return
+      }
+
+      // HTTP/非 2xx: 按状态分级，只有 network 错才算「连接断开」
+      if (!response.ok) {
+        if (response.status === 401) { handleAuthFail(); return }
+        let detailText = 'Request failed'
+        try {
+          const errData = await response.json().catch(() => null)
+          if (errData && errData.detail) detailText = String(errData.detail)
+          else detailText = await response.text() || detailText
+        } catch (_) { /* ignore */ }
+        const tag = response.status >= 500 ? '后端异常' : response.status >= 400 ? '请求错误' : '服务异常'
+        setMessages(prev => prev.map(m =>
+          m.id === assistantMsgId
+            ? { ...m, content: `${tag}(${response.status}): ${detailText}`, isStreaming: false, isThinking: false }
+            : m
+        ))
+        setError(`${tag}(${response.status}): ${detailText}`)
+        markStreamEnded()
+        return
+      }
+
+      // 解析 SSE 字节流：ReadableStream 逐行，找 data: {...} 帧
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+      let authHandled = false
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+
+          // 逐帧切：SSE 帧之间是空行（\n\n 或 \r\n\r\n）
+          let idx
+          while ((idx = buffer.indexOf('\n\n')) >= 0 || (idx = buffer.indexOf('\r\n\r\n')) >= 0) {
+            const rawFrame = buffer.slice(0, idx)
+            buffer = buffer.slice(idx + (buffer[idx] === '\r' ? 4 : 2))
+
+            // 提取所有 data: 行，拼接成一个完整 JSON
+            const dataLines = []
+            rawFrame.split(/\r?\n/).forEach(line => {
+              const trimmed = line.trimStart()
+              if (trimmed.startsWith('data:')) {
+                dataLines.push(trimmed.slice(5).replace(/^ /, ''))
+              }
+            })
+            if (dataLines.length === 0) continue
+            const dataStr = dataLines.join('\n')
+            if (dataStr === '') continue
+
+            let event
+            try { event = JSON.parse(dataStr) } catch (parseErr) {
+              console.error('SSE parse error:', parseErr, 'raw:', dataStr)
+              continue
+            }
+
+            // 错误分级：优先看 SSE 事件里是否自带 error_type
+            if (event.type === 'error') {
+              const et = String(event.error_type || event.errorType || '').toLowerCase()
+              const msg = String(event.message || event.error || '未知错误')
+              if (et === 'auth' && !authHandled) { authHandled = true; handleAuthFail(); return }
+              if (et === 'param')    { setError(`参数错误：${msg}`) }
+              else if (et === 'internal') { setError(`后端异常：${msg}`) }
+              else if (response.status === 200 && et === '') { /* fallback 通用 */ }
+              // 交给统一渲染：在消息卡片里显示错误
+              handleStreamEvent(assistantMsgId, event)
+              markStreamEnded()
+              return
+            }
+
+            handleStreamEvent(assistantMsgId, event)
+            if (event.type === 'done') {
+              markStreamEnded()
+              try { await reader.cancel() } catch (_) { /* noop */ }
+              return
+            }
+          }
+        }
+        // 正常读到流 EOF：若从未收到 done，当作完成
+        if (!streamEndedRef.current) {
+          markStreamEnded()
+        }
+      } catch (readErr) {
+        if (controller.signal.aborted) return
+        console.error('SSE read error:', readErr)
+        // 读阶段抛的错：走重试逻辑，但最多 3 次，超过显示后端异常详情
+        if (retryCountRef.current < 3) {
+          const delay = Math.pow(2, retryCountRef.current) * 1000
+          retryCountRef.current += 1
+          retryTimerRef.current = setTimeout(() => {
+            runSseOnce().catch(err => console.error('SSE read retry failed:', err))
+          }, delay)
+          return
+        }
+        setMessages(prev => prev.map(m =>
+          m.id === assistantMsgId
+            ? { ...m, content: `后端异常：${readErr?.message || '读取中断'}`, isStreaming: false, isThinking: false }
+            : m
+        ))
+        setError(`后端异常：${readErr?.message || '读取中断'}`)
+        markStreamEnded()
       }
     }
 
-    try {
-      const sseUrl = buildSseUrl()
-      const eventSource = new EventSource(sseUrl)
-      eventSourceRef.current = eventSource
-      bindEventSource(eventSource)
-    } catch (err) {
-      console.error('Chat error:', err)
-      setError(err.message || '连接失败')
-      setLoading(false)
+    runSseOnce().catch(err => {
+      console.error('Chat runSseOnce top-level error:', err)
       setMessages(prev => prev.map(m =>
         m.id === assistantMsgId
-          ? { ...m, content: `连接出错: ${err.message}`, isStreaming: false, isThinking: false }
+          ? { ...m, content: `连接出错: ${err?.message || err}`, isStreaming: false, isThinking: false }
           : m
       ))
-    }
+      setError(err?.message || '连接失败')
+      markStreamEnded()
+    })
   }
 
   const handleStreamEvent = (msgId, event) => {

@@ -74,6 +74,18 @@ backend/tests/data/
 # Frontend build
 frontend/dist/
 
+# Runtime PID files (start.sh / start.ps1 自动生成的进程 pid，绝对不能提交)
+.runtime_*.pid
+
+# Coverage / Test artifacts
+.coverage
+coverage.xml
+htmlcov/
+
+# macOS Finder / Windows Thumbs
+.DS_Store
+Thumbs.db
+
 # Root-level temp dirs
 /docs/
 /scripts/
